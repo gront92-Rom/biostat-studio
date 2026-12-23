@@ -380,7 +380,7 @@ class GraphView(QWidget):
         self.logx_chk = QCheckBox("Log X axis")
         self.logy_chk = QCheckBox("Log Y axis")
         self.legend_chk = QCheckBox("Show legend")
-        self.brackets_chk = QCheckBox("Significance brackets (from verified run)")
+        self.brackets_chk = QCheckBox("Sig. brackets (verified run)")
         btn_color = QPushButton("Pick primary color…")
         btn_color.clicked.connect(self._pick_color)
 

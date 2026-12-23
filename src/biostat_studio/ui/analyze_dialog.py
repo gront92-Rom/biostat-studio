@@ -148,7 +148,7 @@ class AnalyzeDialog(QDialog):
         self.val_badge_lbl = QLabel("")
         self.val_badge_lbl.setWordWrap(True)
         self.val_badge_lbl.setStyleSheet(
-            "background: #eef4fa; border: 1px solid #c3d7ea; color: #1e4163; border-radius: 6px; padding: 4px 8px; font-size: 11.5px; font-weight: 600;"
+            "background: #eef4fa; border: 1px solid #c3d7ea; color: #1e4163; border-radius: 6px; padding: 4px 8px; margin-bottom: 5px; font-size: 11.5px; font-weight: 600;"
         )
         rlay.addWidget(self.val_badge_lbl)
 
