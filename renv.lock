@@ -1,0 +1,26 @@
+{
+  "R": {
+    "Version": "4.6.x (template_pending_live_r_install)",
+    "Repositories": [
+      {
+        "Name": "CRAN",
+        "URL": "https://cloud.r-project.org"
+      }
+    ]
+  },
+  "Meta": {
+    "Status": "template_pending_live_r_lock",
+    "Note": "Run scripts/install_r_packages.R once R is installed on Windows, then freeze exact versions via renv::snapshot()."
+  },
+  "Packages": {
+    "jsonlite":   { "Package": "jsonlite",   "Source": "Repository", "Repository": "CRAN", "RequiredFor": "worker IPC" },
+    "car":        { "Package": "car",        "Source": "Repository", "Repository": "CRAN", "RequiredFor": "Type III ANOVA" },
+    "afex":       { "Package": "afex",       "Source": "Repository", "Repository": "CRAN", "RequiredFor": "RM-ANOVA (fun_aggregate=NULL)" },
+    "lme4":       { "Package": "lme4",       "Source": "Repository", "Repository": "CRAN", "RequiredFor": "Mixed-effects models" },
+    "lmerTest":   { "Package": "lmerTest",   "Source": "Repository", "Repository": "CRAN", "RequiredFor": "Satterthwaite/KR df" },
+    "emmeans":    { "Package": "emmeans",    "Source": "Repository", "Repository": "CRAN", "RequiredFor": "Post-hoc multiplicity" },
+    "glmmTMB":    { "Package": "glmmTMB",    "Source": "Repository", "Repository": "CRAN", "RequiredFor": "Count GLMM + offset" },
+    "drc":        { "Package": "drc",        "Source": "Repository", "Repository": "CRAN", "RequiredFor": "4PL/5PL dose-response" },
+    "effectsize": { "Package": "effectsize", "Source": "Repository", "Repository": "CRAN", "RequiredFor": "Hedges g / Cohen d" }
+  }
+}
