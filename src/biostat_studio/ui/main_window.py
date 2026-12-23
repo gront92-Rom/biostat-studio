@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -61,7 +59,7 @@ from biostat_studio.workers.r_runner import run_r_analysis
 class MainWindow(QMainWindow):
     def __init__(self, db_path: str | Path | None = None) -> None:
         super().__init__()
-        self.setWindowTitle("BioStat Studio v0.1 — Offline Biostatistics Workbench")
+        self.setWindowTitle("BioStat Studio v0.3 — Offline Biostatistics Workbench")
         self.resize(1320, 820)
         self.setStyleSheet(APP_QSS)
 
@@ -327,8 +325,18 @@ class MainWindow(QMainWindow):
             self.pseudo_banner.setText(rep.message)
         else:
             self.pseudo_banner.setVisible(False)
-        self.graph_view.set_data(tbl.name, scols, srows, is_stale=False, has_error=False,
-                                 preferred_type="superplot" if rep.is_detected else None)
+        linked_res = self.db.get_latest_run(self._active_analysis_id) if self._active_analysis_id else None
+        has_stale_anl = any(a["is_stale"] for a in self.db.list_analyses(self.project_id) if a["table_id"] == tbl.table_id)
+        has_err_anl = bool(linked_res and linked_res.table_id == tbl.table_id and linked_res.status != "ok")
+        self.graph_view.set_data(
+            tbl.name,
+            scols,
+            srows,
+            is_stale=has_stale_anl,
+            has_error=has_err_anl,
+            preferred_type="superplot" if rep.is_detected else None,
+            linked_result=linked_res if (linked_res and linked_res.table_id == tbl.table_id) else None,
+        )
 
     def _update_header_status(self, tbl: TableData) -> None:
         self.table_banner.setText(f"{tbl.name}  ·  {tbl.table_type.value}")
@@ -453,7 +461,7 @@ class MainWindow(QMainWindow):
         if not self._active_table:
             return
         new_cols, new_rows = transpose_matrix(self.sheet_model.get_columns(), self.sheet_model.get_rows())
-        self.sheet_model.replace_all(new_cols, new_rows, "Transpose table")
+        self.sheet_model.replace_all(new_cols, new_rows, "Transpose table", new_excluded=set())
         self._flush_active_table()
 
     def _undo(self) -> None:
@@ -642,7 +650,37 @@ class MainWindow(QMainWindow):
             return
         spec, _, _ = self.db.get_analysis_spec(analysis_id)
         tbl = self.db.get_table(spec.table_id)
-        scols, srows = spreadsheet_to_structured(tbl)
+        # Reconstruct the EXACT masked/sliced table used at run time (P1-11 fix)
+        excl_set = {(int(r), int(c)) for r, c in tbl.excluded_cells}
+        bounds = (res.provenance or {}).get("selection_bounds") or (spec.options or {}).get("selection_bounds")
+        if bounds and len(bounds) == 4:
+            r0, r1, c0, c1 = [int(x) for x in bounds]
+            hi_c = min(c1 + 1, len(tbl.columns))
+            sel_idx = list(range(c0, hi_c))
+            id_roles = ("subject", "subunit", "offset", "label")
+            prefix_idx = [i for i, col in enumerate(tbl.columns) if i not in sel_idx and col.role.value in id_roles]
+            keep_idx = prefix_idx + sel_idx
+            run_cols = [tbl.columns[i] for i in keep_idx]
+            run_rows = [
+                [None if (r, i) in excl_set else tbl.rows[r][i] for i in keep_idx]
+                for r in range(r0, min(r1 + 1, len(tbl.rows)))
+            ]
+        else:
+            run_cols = tbl.columns
+            run_rows = [
+                [None if (r, c) in excl_set else val for c, val in enumerate(row)]
+                for r, row in enumerate(tbl.rows)
+            ]
+        rebuilt_sha = canonical_table_sha256(run_cols, run_rows)
+        if rebuilt_sha != res.input_sha256:
+            QMessageBox.critical(
+                self,
+                "Bundle integrity mismatch",
+                f"Export aborted: reconstructed input SHA ({rebuilt_sha[:12]}) != run input SHA ({res.input_sha256[:12]}).",
+            )
+            return
+        run_tbl = TableData(tbl.table_id, tbl.project_id, tbl.name, tbl.table_type, run_cols, run_rows)
+        scols, srows = spreadsheet_to_structured(run_tbl, drop_missing_values=False)
         path, _ = QFileDialog.getSaveFileName(self, "Export reproducible ZIP bundle", f"{spec.name}.zip", "ZIP archive (*.zip)")
         if not path:
             return

@@ -5,6 +5,10 @@ if (!requireNamespace("jsonlite", quietly = TRUE)) {
 }
 
 get_script_dir <- function() {
+  env_dir <- Sys.getenv("BIOSTAT_R_SCRIPTS_DIR", unset = "")
+  if (nzchar(env_dir) && dir.exists(env_dir)) {
+    return(normalizePath(env_dir))
+  }
   cmd_args <- commandArgs(trailingOnly = FALSE)
   file_arg <- grep("^--file=", cmd_args, value = TRUE)
   if (length(file_arg) > 0) {
@@ -17,7 +21,8 @@ source(file.path(get_script_dir(), "methods_core.R"), local = FALSE)
 source(file.path(get_script_dir(), "methods_bio.R"), local = FALSE)
 
 write_json_result <- function(out_path, obj) {
-  jsonlite::write_json(obj, path = out_path, auto_unbox = TRUE, digits = 12, null = "null", na = "null", pretty = TRUE)
+  # I(15) preserves significant digits so tiny p-values (< 1e-12) are NEVER rounded to 0.
+  jsonlite::write_json(obj, path = out_path, auto_unbox = TRUE, digits = I(15), null = "null", na = "null", pretty = TRUE)
 }
 
 check_required_packages <- function(pkgs) {
@@ -39,12 +44,14 @@ check_required_packages <- function(pkgs) {
 
 run_biostat_job <- function(spec_path, data_path, out_path) {
   t0 <- proc.time()[["elapsed"]]
-  spec <- jsonlite::fromJSON(spec_path, simplifyVector = TRUE)
-  method_id <- spec$method_id
-  engine_id <- spec$engine_id
-  req_pkgs <- if (!is.null(spec$required_packages)) spec$required_packages else character(0)
+  method_id <- "unknown"
+  engine_id <- "r_unknown"
 
   res <- tryCatch({
+    spec <- jsonlite::fromJSON(spec_path, simplifyVector = TRUE)
+    method_id <- spec$method_id
+    engine_id <- spec$engine_id
+    req_pkgs <- if (!is.null(spec$required_packages)) spec$required_packages else character(0)
     pkg_vers <- check_required_packages(req_pkgs)
     df <- utils::read.csv(data_path, stringsAsFactors = FALSE, check.names = FALSE, na.strings = c("", "NA", "NaN", "null"))
 
@@ -74,8 +81,9 @@ run_biostat_job <- function(spec_path, data_path, out_path) {
     msg <- conditionMessage(e)
     code <- "R_WORKER_EXCEPTION"
     for (cand in c("MISSING_R_PACKAGE", "DUPLICATE_WITHIN_SUBJECT_REPLICATES",
-                   "RM_MISSING_VALUES", "EXPLICIT_SWITCH_REQUIRED",
-                   "INVALID_GROUP_COUNT", "INVALID_OFFSET", "UNKNOWN_METHOD")) {
+                   "RM_MISSING_VALUES", "EXPLICIT_SWITCH_REQUIRED", "UNSUPPORTED_MODEL",
+                   "INVALID_GROUP_COUNT", "INVALID_OFFSET", "INVALID_OPTIONS",
+                   "INSUFFICIENT_N", "UNKNOWN_METHOD")) {
       if (startsWith(msg, cand) || grepl(cand, msg, fixed = TRUE)) {
         code <- cand
         break

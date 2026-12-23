@@ -1,5 +1,4 @@
-﻿-e file:///C:/Users/MiCAM/.gemini/antigravity/scratch/biostat-studio
-cloudpickle==3.1.3
+﻿cloudpickle==3.1.3
 colorama==0.4.6
 contourpy==1.4.0
 cycler==0.12.1

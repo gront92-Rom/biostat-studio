@@ -44,14 +44,38 @@ def extract_verified_fit(result: AnalysisResult | None) -> dict[str, Any] | None
     if result.method_id not in ("nonlinear_regression", "dose_response"):
         return None
     for tbl in result.summary_tables:
-        if "parameter" in str(tbl.get("title", "")).lower() or "drc" in str(tbl.get("title", "")).lower():
-            params = {str(r.get("param", "")): float(r["estimate"]) for r in tbl.get("rows", []) if r.get("estimate") is not None}
+        t_low = str(tbl.get("title", "")).lower()
+        if "parameter" in t_low or "drc" in t_low or "lm (linear)" in t_low or "nls (" in t_low:
+            params: dict[str, float] = {}
+            for r in tbl.get("rows", []):
+                raw_val = r.get("estimate") if r.get("estimate") is not None else r.get("Estimate")
+                if raw_val is None:
+                    continue
+                try:
+                    params[str(r.get("param", ""))] = float(raw_val)
+                except (TypeError, ValueError):
+                    continue
             if params:
+                # Normalize R drc (b/c/d/e:(Intercept)) and nls lowercase keys
+                norm: dict[str, float] = dict(params)
+                if "y0" in norm and "Y0" not in norm:
+                    norm["Y0"] = norm["y0"]
+                if "plateau" in norm and "Plateau" not in norm:
+                    norm["Plateau"] = norm["plateau"]
+                if "k" in norm and "K" not in norm:
+                    norm["K"] = norm["k"]
+                if all(k in norm for k in ("b:(Intercept)", "c:(Intercept)", "d:(Intercept)", "e:(Intercept)")):
+                    norm["hill_slope"] = -norm["b:(Intercept)"]
+                    norm["bottom"] = norm["c:(Intercept)"]
+                    norm["top"] = norm["d:(Intercept)"]
+                    e_val = norm["e:(Intercept)"]
+                    if e_val > 0:
+                        norm["log10_EC50"] = float(np.log10(e_val))
                 return {
                     "run_id": result.run_id,
                     "method_id": result.method_id,
                     "model": str(result.metrics.get("model", "")),
-                    "params": params,
+                    "params": norm,
                     "r_squared": result.metrics.get("r_squared"),
                 }
     return None
@@ -182,6 +206,9 @@ def render_plot_to_axes(
                     lx_g = np.linspace(np.log10(xv.min()), np.log10(xv.max()), 200)
                     ax.plot(np.power(10.0, lx_g), p["bottom"] + (p["top"] - p["bottom"]) / (1.0 + 10.0 ** ((p["log10_EC50"] - lx_g) * p["hill_slope"])),
                             color=palette[1], lw=2.0, label=f"Verified 4PL ({verified_fit['run_id']})")
+                else:
+                    ax.text(0.02, 0.96, f"Verified fit ({verified_fit['run_id']}) has unsupported curve shape",
+                            transform=ax.transAxes, fontsize=7.8, color="#8f2f21", va="top")
             else:
                 ax.text(0.02, 0.96, "No verified fit run — run Dose–response / Nonlinear regression first",
                         transform=ax.transAxes, fontsize=7.8, color="#8f2f21", va="top")

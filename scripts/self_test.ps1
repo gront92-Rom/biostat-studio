@@ -1,5 +1,6 @@
 ﻿# BioStat Studio S9 — Engine Self-Test & Build Manifest Generator (PowerShell 5.1)
 param(
+    [ValidateSet("developer", "standalone")]
     [string]$Edition = "developer"
 )
 
@@ -18,8 +19,11 @@ if (Test-Path "C:\Windows\Fonts") {
 }
 
 Write-Host "=== Running BioStat Studio self-test on $env:COMPUTERNAME ==="
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 $pytestOut = & $venvPy -m pytest (Join-Path $Root "tests") -q 2>&1
 $pytestCode = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
 $pytestText = ($pytestOut | Out-String).Trim()
 Write-Host $pytestText
 
@@ -76,5 +80,7 @@ out = root / 'build_manifest.json'
 out.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding='utf-8')
 print(f'MANIFEST_WRITTEN={out}')
 "@
+$manifestCode = $LASTEXITCODE
 Write-Host $manifestJson
 if ($pytestCode -ne 0) { exit $pytestCode }
+if ($manifestCode -ne 0) { exit $manifestCode }

@@ -88,12 +88,18 @@ def build_standalone_python_worker_source() -> str:
     """Return a self-contained copy of python_worker_cli.py with ZERO biostat_studio imports."""
     src_path = Path(__file__).resolve().parents[1] / "workers" / "python_worker_cli.py"
     code = src_path.read_text(encoding="utf-8")
+    needle = "from biostat_studio.core.provenance import utc_now_iso"
+    if needle not in code:
+        raise RuntimeError(f"Standalone worker extraction failed: missing import line {needle!r}")
     replacement = (
         "from datetime import datetime, timezone\n\n"
         "def utc_now_iso() -> str:\n"
         "    return datetime.now(timezone.utc).isoformat(timespec='seconds')\n"
     )
-    return code.replace("from biostat_studio.core.provenance import utc_now_iso", replacement)
+    out = code.replace(needle, replacement, 1)
+    if "biostat_studio" in out:
+        raise RuntimeError("Standalone worker still contains 'biostat_studio' references!")
+    return out
 
 
 def build_reproducible_python_script(
@@ -141,6 +147,7 @@ def build_reproducible_r_script(
 # Engine: {spec.engine_id}
 
 args_dir <- if (interactive()) getwd() else dirname(normalizePath(sub("^--file=", "", grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)[1])))
+Sys.setenv(BIOSTAT_R_SCRIPTS_DIR = file.path(args_dir, "r_scripts"))
 source(file.path(args_dir, "r_scripts", "runner.R"), local = FALSE)
 run_biostat_job(
   spec_path = file.path(args_dir, {spec_filename!r}),
@@ -173,9 +180,14 @@ def export_standalone_zip_bundle(
         if k.lower() not in ("python", "r") and v != "not_installed"
     ]
 
+    spec_payload = dict(spec.to_dict())
+    if result.generated_script_lang == "r":
+        from biostat_studio.core.registry import get_engine
+        spec_payload["required_packages"] = list(get_engine(spec.method_id, spec.engine_id).packages)
+
     with zipfile.ZipFile(out_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("data.csv", buf.getvalue())
-        zf.writestr("spec.json", json.dumps(spec.to_dict(), ensure_ascii=False, indent=2))
+        zf.writestr("spec.json", json.dumps(spec_payload, ensure_ascii=False, indent=2))
         zf.writestr("result.json", json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
         zf.writestr("METHODS_EN.txt", result.methods_text_en)
         zf.writestr("METHODS_RU.txt", result.methods_text_ru)

@@ -13,7 +13,11 @@ Set-Location $Root
 Write-Host "=== BioStat Studio Bootstrap ($env:COMPUTERNAME) ==="
 $os = [System.Environment]::OSVersion.VersionString
 $arch = $env:PROCESSOR_ARCHITECTURE
-$freeGB = [math]::Round((Get-PSDrive ($Root.Substring(0,1))).Free / 1GB, 1)
+if ($Root -match "^[A-Za-z]:") {
+    $freeGB = [math]::Round((Get-PSDrive ($Root.Substring(0,1))).Free / 1GB, 1)
+} else {
+    $freeGB = "unknown (UNC)"
+}
 Write-Host "OS: $os | Arch: $arch | Free disk: $freeGB GB"
 
 $uv = Get-Command uv -ErrorAction SilentlyContinue
@@ -25,10 +29,16 @@ if (-not (Test-Path $venvPy)) {
         & $uv.Source venv (Join-Path $Root ".venv") --python 3.12
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } else {
-        $sysPy = Get-Command python -ErrorAction SilentlyContinue
-        if (-not $sysPy) { throw "Neither 'uv' nor 'python' found on PATH." }
-        Write-Host "Creating isolated .venv via python -m venv..."
-        & $sysPy.Source -m venv (Join-Path $Root ".venv")
+        $sysPy = Get-Command py -ErrorAction SilentlyContinue
+        if ($sysPy) {
+            Write-Host "Creating isolated .venv via py -3..."
+            & $sysPy.Source -3 -m venv (Join-Path $Root ".venv")
+        } else {
+            $sysPy = Get-Command python -ErrorAction SilentlyContinue
+            if (-not $sysPy) { throw "Neither 'uv', 'py', nor 'python' found on PATH." }
+            Write-Host "Creating isolated .venv via python -m venv..."
+            & $sysPy.Source -m venv (Join-Path $Root ".venv")
+        }
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 }

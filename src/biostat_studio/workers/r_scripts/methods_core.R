@@ -48,7 +48,8 @@ run_core_r_method <- function(df, spec, pkg_vers) {
     warns <- c(warns, check_pseudo_r(df, r$subject_col, gcol))
     work <- data.frame(y = suppressWarnings(as.numeric(df[[vcol]])), g = as.factor(df[[gcol]]))
     work <- work[!is.na(work$y) & !is.na(work$g), , drop = FALSE]
-    if (nlevels(droplevels(work$g)) != 2) stop("INVALID_GROUP_COUNT: t-test requires 2 groups.")
+    work$g <- droplevels(work$g)
+    if (nlevels(work$g) != 2) stop("INVALID_GROUP_COUNT: t-test requires 2 groups.")
     fit <- stats::t.test(y ~ g, data = work, var.equal = eq, alternative = alt, conf.level = conf)
     metrics <- list(
       test = if (eq) "Student t-test" else "Welch t-test",
@@ -67,6 +68,7 @@ run_core_r_method <- function(df, spec, pkg_vers) {
     alt <- sub("two-sided", "two.sided", if (!is.null(o$alternative)) o$alternative else "two.sided", fixed = TRUE)
     work <- data.frame(s = as.character(df[[scol]]), g = as.character(df[[gcol]]), y = suppressWarnings(as.numeric(df[[vcol]])))
     work <- work[!is.na(work$s) & !is.na(work$g), , drop = FALSE]
+    if (nrow(work) == 0) stop("INSUFFICIENT_N: No valid rows for paired t-test.")
     dup <- max(table(work$s, work$g))
     if (dup > 1) stop(sprintf("DUPLICATE_WITHIN_SUBJECT_REPLICATES: up to %d rows per (%s, %s).", dup, scol, gcol))
     wide <- stats::reshape(work, idvar = "s", timevar = "g", direction = "wide")
@@ -85,9 +87,10 @@ run_core_r_method <- function(df, spec, pkg_vers) {
     warns <- c(warns, check_pseudo_r(df, r$subject_col, gcol))
     work <- data.frame(y = suppressWarnings(as.numeric(df[[vcol]])), g = droplevels(as.factor(df[[gcol]])))
     work <- work[!is.na(work$y) & !is.na(work$g), , drop = FALSE]
+    work$g <- droplevels(work$g)
     if (nlevels(work$g) != 2) stop("INVALID_GROUP_COUNT: Mann-Whitney requires 2 groups.")
-    fit <- stats::wilcox.test(y ~ g, data = work, paired = FALSE, alternative = alt, correct = cont, conf.int = TRUE, conf.level = conf)
-    metrics <- list(statistic_W = unname(fit$statistic), p_value = fit$p.value, continuity_correction = cont)
+    fit <- stats::wilcox.test(y ~ g, data = work, paired = FALSE, alternative = alt, correct = cont, conf.int = FALSE)
+    metrics <- list(statistic_U = unname(fit$statistic), p_value = fit$p.value, continuity_correction = cont)
     tables <- list(list(title = "R stats::wilcox.test", rows = list(metrics)))
     n_sum <- sprintf("N=%d across 2 groups", nrow(work))
 
@@ -95,11 +98,17 @@ run_core_r_method <- function(df, spec, pkg_vers) {
     vcol <- r$value_col; gcol <- r$group_col; scol <- r$subject_col
     work <- data.frame(s = as.character(df[[scol]]), g = as.character(df[[gcol]]), y = suppressWarnings(as.numeric(df[[vcol]])))
     work <- work[!is.na(work$s) & !is.na(work$g), , drop = FALSE]
+    if (nrow(work) == 0) stop("INSUFFICIENT_N: No valid paired observations.")
     if (max(table(work$s, work$g)) > 1) stop("DUPLICATE_WITHIN_SUBJECT_REPLICATES: Duplicate paired rows.")
-    wide <- stats::complete.cases(stats::reshape(work, idvar = "s", timevar = "g", direction = "wide"))
-    wd <- stats::reshape(work, idvar = "s", timevar = "g", direction = "wide")[wide, , drop = FALSE]
-    fit <- stats::wilcox.test(wd[[2]], wd[[3]], paired = TRUE)
-    metrics <- list(statistic_V = unname(fit$statistic), p_value = fit$p.value, n_pairs = nrow(wd))
+    wd_all <- stats::reshape(work, idvar = "s", timevar = "g", direction = "wide")
+    wd <- wd_all[stats::complete.cases(wd_all), , drop = FALSE]
+    if (ncol(wd) != 3 || nrow(wd) < 1) stop("INSUFFICIENT_N: Wilcoxon signed-rank requires 2 conditions with >= 1 complete pair.")
+    alt <- sub("two-sided", "two.sided", if (!is.null(o$alternative)) o$alternative else "two.sided", fixed = TRUE)
+    if (!is.null(o$zero_method) && tolower(as.character(o$zero_method)) != "wilcox") {
+      stop(sprintf("INVALID_OPTIONS: R stats::wilcox.test does not support zero_method='%s' (use 'wilcox' or Python SciPy).", o$zero_method))
+    }
+    fit <- stats::wilcox.test(wd[[2]], wd[[3]], paired = TRUE, alternative = alt)
+    metrics <- list(statistic_W = unname(fit$statistic), p_value = fit$p.value, n_pairs = nrow(wd))
     tables <- list(list(title = "R stats::wilcox.test (paired)", rows = list(metrics)))
     n_sum <- sprintf("%d complete pairs", nrow(wd))
 
@@ -126,11 +135,11 @@ run_core_r_method <- function(df, spec, pkg_vers) {
       work <- data.frame(y = suppressWarnings(as.numeric(df[[vcol]])), g = droplevels(as.factor(df[[gcol]])))
       work <- work[!is.na(work$y) & !is.na(work$g), , drop = FALSE]
       fit <- stats::lm(y ~ g, data = work)
-      av <- car::Anova(fit, type = ss_type)
+      av <- if (ss_type == 1L) stats::anova(fit) else car::Anova(fit, type = ss_type)
       emm <- emmeans::emmeans(fit, ~ g)
       pairs_df <- as.data.frame(pairs(emm, adjust = if (p_adj == "fdr_bh") "BH" else p_adj))
       tables <- list(
-        list(title = sprintf("car::Anova (Type %d SS, contr.sum)", ss_type), rows = df_to_rows(cbind(term = rownames(av), av))),
+        list(title = sprintf("%s (Type %d SS, contr.sum)", if (ss_type == 1L) "stats::anova" else "car::Anova", ss_type), rows = df_to_rows(cbind(term = rownames(av), av))),
         list(title = sprintf("emmeans post-hoc (%s)", p_adj), rows = df_to_rows(pairs_df))
       )
       n_sum <- sprintf("N=%d, %d groups", nrow(work), nlevels(work$g))
@@ -138,15 +147,16 @@ run_core_r_method <- function(df, spec, pkg_vers) {
       fa <- r$factor_a_col; fb <- r$factor_b_col
       warns <- c(warns, check_pseudo_r(df, r$subject_col, fa))
       work <- data.frame(y = suppressWarnings(as.numeric(df[[vcol]])),
-                         a = droplevels(as.factor(df[[fa]])),
-                         b = droplevels(as.factor(df[[fb]])))
+                         a = as.factor(df[[fa]]),
+                         b = as.factor(df[[fb]]))
       work <- work[stats::complete.cases(work), , drop = FALSE]
+      work$a <- droplevels(work$a); work$b <- droplevels(work$b)
       fit <- stats::lm(y ~ a * b, data = work)
-      av <- car::Anova(fit, type = ss_type)
+      av <- if (ss_type == 1L) stats::anova(fit) else car::Anova(fit, type = ss_type)
       emm <- emmeans::emmeans(fit, ~ a * b)
       pairs_df <- as.data.frame(pairs(emm, adjust = if (p_adj == "fdr_bh") "BH" else p_adj))
       tables <- list(
-        list(title = sprintf("car::Anova Two-way (Type %d SS, contr.sum)", ss_type), rows = df_to_rows(cbind(term = rownames(av), av))),
+        list(title = sprintf("%s Two-way (Type %d SS, contr.sum)", if (ss_type == 1L) "stats::anova" else "car::Anova", ss_type), rows = df_to_rows(cbind(term = rownames(av), av))),
         list(title = sprintf("emmeans post-hoc (%s)", p_adj), rows = df_to_rows(pairs_df))
       )
       n_sum <- sprintf("N=%d (%s x %s)", nrow(work), fa, fb)
@@ -178,12 +188,24 @@ run_core_r_method <- function(df, spec, pkg_vers) {
       fun_agg <- NULL
     }
     complete_mask <- stats::complete.cases(work)
-    if (any(!complete_mask) && miss_pol == "error") {
-      stop("RM_MISSING_VALUES: Missing cells present. Explicit listwise_drop or explicit switch to mixed_effects required.")
+    if (any(!complete_mask)) {
+      if (miss_pol == "error") {
+        stop("RM_MISSING_VALUES: Missing cells present. Explicit listwise_drop or explicit switch to mixed_effects required.")
+      }
+      if (miss_pol == "explicit_mixed_effects") {
+        stop("EXPLICIT_SWITCH_REQUIRED: Switch method explicitly to mixed_effects.")
+      }
+      if (miss_pol == "listwise_drop") {
+        bad_s <- unique(work$s[!complete_mask])
+        work <- work[!(work$s %in% bad_s), , drop = FALSE]
+        warns <- c(warns, list(list(
+          code = "RM_LISTWISE_SUBJECTS_DROPPED",
+          severity = "warning",
+          message = sprintf("Explicitly dropped %d incomplete subject(s): %s.", length(bad_s), paste(head(bad_s, 10), collapse = ", "))
+        )))
+      }
     }
-    if (any(!complete_mask) && miss_pol == "explicit_mixed_effects") {
-      stop("EXPLICIT_SWITCH_REQUIRED: Switch method explicitly to mixed_effects.")
-    }
+    if (length(unique(work$s)) < 2) stop("INSUFFICIENT_N: RM-ANOVA requires >= 2 complete subjects.")
     fit <- afex::aov_car(y ~ Error(s / g), data = work, fun_aggregate = fun_agg, type = 3)
     av_tbl <- as.data.frame(summary(fit)$univariate.tests)
     av_tbl <- cbind(term = rownames(av_tbl), av_tbl)
@@ -233,10 +255,11 @@ run_core_r_method <- function(df, spec, pkg_vers) {
   } else if (m == "correlation") {
     xcol <- r$x_col; ycol <- r$y_col
     cm <- if (!is.null(o$corr_method)) tolower(o$corr_method) else "pearson"
+    alt <- sub("two-sided", "two.sided", if (!is.null(o$alternative)) o$alternative else "two.sided", fixed = TRUE)
     warns <- c(warns, check_pseudo_r(df, r$subject_col, NULL))
     work <- data.frame(x = suppressWarnings(as.numeric(df[[xcol]])), y = suppressWarnings(as.numeric(df[[ycol]])))
     work <- work[stats::complete.cases(work), , drop = FALSE]
-    fit <- stats::cor.test(work$x, work$y, method = cm, conf.level = conf)
+    fit <- stats::cor.test(work$x, work$y, method = cm, alternative = alt, conf.level = conf)
     metrics <- list(method = cm, estimate = unname(fit$estimate), p_value = fit$p.value, n_pairs = nrow(work))
     tables <- list(list(title = sprintf("R stats::cor.test (%s)", cm), rows = list(metrics)))
     n_sum <- sprintf("%d XY pairs", nrow(work))

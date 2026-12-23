@@ -36,7 +36,7 @@ def _write_csv(path: Path, columns: list[ColumnMeta], rows: list[list[Any]]) -> 
 
 def probe_r_packages(packages: list[str], rscript_exe: str | None = None) -> dict[str, Any]:
     """Read-only check of R version and installed packages."""
-    exe = rscript_exe or find_rscript()
+    exe = find_rscript() if rscript_exe is None else rscript_exe
     if not exe:
         return {"installed": False, "r_version": None, "packages": {p: None for p in packages}}
     pkg_vec = ", ".join(f'"{p}"' for p in packages)
@@ -46,7 +46,7 @@ def probe_r_packages(packages: list[str], rscript_exe: str | None = None) -> dic
         'cat(paste0("R_VER=", R.version.string, "\\n")); '
         'for (nm in names(out)) cat(paste0(nm, "=", out[[nm]], "\\n"))'
     )
-    proc = subprocess.run([exe, "--vanilla", "-e", expr], capture_output=True, text=True, timeout=30)
+    proc = subprocess.run([exe, "--vanilla", "-e", expr], capture_output=True, text=True, timeout=30, encoding="utf-8", errors="replace")
     r_ver = None
     found: dict[str, str | None] = {}
     for line in proc.stdout.splitlines():
@@ -70,7 +70,7 @@ def run_r_analysis(
     """Run an R analysis strictly via isolated Rscript subprocess."""
     run_id = f"run_{uuid.uuid4().hex[:10]}"
     eng = get_engine(spec.method_id, spec.engine_id)
-    exe = rscript_exe or find_rscript()
+    exe = find_rscript() if rscript_exe is None else rscript_exe
 
     if not exe:
         pkgs_hint = ", ".join(f'"{p}"' for p in (*eng.packages, "jsonlite"))

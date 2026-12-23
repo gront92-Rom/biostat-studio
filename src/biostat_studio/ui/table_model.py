@@ -97,11 +97,18 @@ class BulkPatchCommand(QUndoCommand):
                     if cc < self.prev_n_cols:
                         self.model._rows[rr][cc] = val
         self.model._shrink_shape(self.prev_n_rows, self.prev_n_cols)
+        if self.model._rows and self.model._columns:
+            tl = self.model.index(self.top_row, self.left_col)
+            br = self.model.index(
+                min(self.top_row + len(self.prev_vals) - 1, len(self.model._rows) - 1),
+                min(self.left_col + (max((len(r) for r in self.prev_vals), default=1) - 1), len(self.model._columns) - 1),
+            )
+            self.model.dataChanged.emit(tl, br, [Qt.DisplayRole, Qt.EditRole, Qt.BackgroundRole])
         self.model.tableMutated.emit(f"Undo: {self.text()}")
 
 
 class ReplaceTableCommand(QUndoCommand):
-    """Undoable full-table replacement (transpose, column meta/role edit, insert/delete)."""
+    """Undoable full-table replacement preserving/remapping excluded-cell flags."""
 
     def __init__(
         self,
@@ -109,19 +116,22 @@ class ReplaceTableCommand(QUndoCommand):
         new_cols: list[ColumnMeta],
         new_rows: list[list[Any]],
         label: str,
+        new_excluded: set[tuple[int, int]] | None = None,
     ) -> None:
         super().__init__(label)
         self.model = model
         self.old_cols = _clone_cols(model._columns)
         self.old_rows = _clone_rows(model._rows)
+        self.old_excluded = set(model._excluded)
         self.new_cols = _clone_cols(new_cols)
         self.new_rows = _clone_rows(new_rows)
+        self.new_excluded = set(model._excluded) if new_excluded is None else set(new_excluded)
 
     def redo(self) -> None:
-        self.model._replace_all(self.new_cols, self.new_rows, self.text())
+        self.model._replace_all(self.new_cols, self.new_rows, self.text(), self.new_excluded)
 
     def undo(self) -> None:
-        self.model._replace_all(self.old_cols, self.old_rows, f"Undo: {self.text()}")
+        self.model._replace_all(self.old_cols, self.old_rows, f"Undo: {self.text()}", self.old_excluded)
 
 
 class BioStatTableModel(QAbstractTableModel):
@@ -173,8 +183,10 @@ class BioStatTableModel(QAbstractTableModel):
         if r < 0 or r >= len(self._rows) or c < 0 or c >= len(self._columns):
             return None
         val = self._rows[r][c]
-        if role in (Qt.DisplayRole, Qt.EditRole):
+        if role == Qt.DisplayRole:
             return format_cell_for_display(val)
+        if role == Qt.EditRole:
+            return "" if val is None else (repr(val) if isinstance(val, float) else str(val))
         if role == Qt.TextAlignmentRole:
             if isinstance(val, (int, float)):
                 return int(Qt.AlignRight | Qt.AlignVCenter)
@@ -291,7 +303,7 @@ class BioStatTableModel(QAbstractTableModel):
         for r in body:
             if len(r) < n_cols:
                 r.extend([None] * (n_cols - len(r)))
-        self.undo_stack.push(ReplaceTableCommand(self, new_cols, body, label))
+        self.undo_stack.push(ReplaceTableCommand(self, new_cols, body, label, new_excluded=set()))
 
     def promote_first_row_to_headers(self) -> None:
         if not self._editable or not self._rows:
@@ -326,14 +338,16 @@ class BioStatTableModel(QAbstractTableModel):
         idx = len(self._rows) if at_row is None else max(0, min(at_row, len(self._rows)))
         new_rows = _clone_rows(self._rows)
         new_rows.insert(idx, [None] * len(self._columns))
-        self.undo_stack.push(ReplaceTableCommand(self, self._columns, new_rows, "Insert row"))
+        new_excl = {(r + 1 if r >= idx else r, c) for r, c in self._excluded}
+        self.undo_stack.push(ReplaceTableCommand(self, self._columns, new_rows, "Insert row", new_excluded=new_excl))
 
     def delete_row(self, row_idx: int) -> None:
         if not self._editable or not (0 <= row_idx < len(self._rows)):
             return
         new_rows = _clone_rows(self._rows)
         new_rows.pop(row_idx)
-        self.undo_stack.push(ReplaceTableCommand(self, self._columns, new_rows, "Delete row"))
+        new_excl = {(r - 1 if r > row_idx else r, c) for r, c in self._excluded if r != row_idx}
+        self.undo_stack.push(ReplaceTableCommand(self, self._columns, new_rows, "Delete row", new_excluded=new_excl))
 
     def insert_empty_column(self, at_col: int | None = None, name: str | None = None) -> None:
         if not self._editable:
@@ -345,7 +359,8 @@ class BioStatTableModel(QAbstractTableModel):
         new_rows = _clone_rows(self._rows)
         for r in new_rows:
             r.insert(idx, None)
-        self.undo_stack.push(ReplaceTableCommand(self, new_cols, new_rows, f"Insert column '{cname}'"))
+        new_excl = {(r, c + 1 if c >= idx else c) for r, c in self._excluded}
+        self.undo_stack.push(ReplaceTableCommand(self, new_cols, new_rows, f"Insert column '{cname}'", new_excluded=new_excl))
 
     def delete_column(self, col_idx: int) -> None:
         if not self._editable or len(self._columns) <= 1 or not (0 <= col_idx < len(self._columns)):
@@ -356,12 +371,19 @@ class BioStatTableModel(QAbstractTableModel):
         for r in new_rows:
             if col_idx < len(r):
                 r.pop(col_idx)
-        self.undo_stack.push(ReplaceTableCommand(self, new_cols, new_rows, f"Delete column '{removed.name}'"))
+        new_excl = {(r, c - 1 if c > col_idx else c) for r, c in self._excluded if c != col_idx}
+        self.undo_stack.push(ReplaceTableCommand(self, new_cols, new_rows, f"Delete column '{removed.name}'", new_excluded=new_excl))
 
-    def replace_all(self, new_cols: list[ColumnMeta], new_rows: list[list[Any]], label: str) -> None:
+    def replace_all(
+        self,
+        new_cols: list[ColumnMeta],
+        new_rows: list[list[Any]],
+        label: str,
+        new_excluded: set[tuple[int, int]] | None = None,
+    ) -> None:
         if not self._editable:
             return
-        self.undo_stack.push(ReplaceTableCommand(self, new_cols, new_rows, label))
+        self.undo_stack.push(ReplaceTableCommand(self, new_cols, new_rows, label, new_excluded=new_excluded))
 
     def slice_to_matrix(self, min_r: int, max_r: int, min_c: int, max_c: int) -> list[list[Any]]:
         out: list[list[Any]] = []
@@ -444,10 +466,18 @@ class BioStatTableModel(QAbstractTableModel):
                 del r[target_cols:]
             self.endRemoveColumns()
 
-    def _replace_all(self, cols: list[ColumnMeta], rows: list[list[Any]], label: str) -> None:
+    def _replace_all(
+        self,
+        cols: list[ColumnMeta],
+        rows: list[list[Any]],
+        label: str,
+        excluded: set[tuple[int, int]] | None = None,
+    ) -> None:
         self.beginResetModel()
         self._columns = copy.deepcopy(cols)
         self._rows = _clone_rows(rows)
+        if excluded is not None:
+            self._excluded = set(excluded)
         self._normalize_rect()
         self.endResetModel()
         self.tableMutated.emit(label)

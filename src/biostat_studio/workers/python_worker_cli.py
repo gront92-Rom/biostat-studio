@@ -608,15 +608,21 @@ def execute_analysis(df: pd.DataFrame, spec: dict[str, Any]) -> dict[str, Any]:
             rm_rows = [{str(k): _clean_obj(v) for k, v in rec.items()} for rec in rm_df.to_dict(orient="records")]
             summary_tables.append({"title": "Repeated-measures ANOVA (Pingouin, GG correction)", "rows": rm_rows})
             first = rm_rows[0] if rm_rows else {}
+            def _pick_key(d: dict[str, Any], *keys: str) -> Any:
+                for k in keys:
+                    if k in d and d[k] is not None:
+                        return d[k]
+                return None
+
             metrics = {
                 "test": "Repeated-measures ANOVA",
                 "n_subjects": int(work[scol].nunique()),
                 "n_levels": len(levels),
-                "F": first.get("F"),
-                "p_unc": first.get("p-unc") or first.get("p_unc"),
-                "p_GG_corr": first.get("p-GG-corr") or first.get("p_GG_corr"),
-                "eps": first.get("eps"),
-                "sphericity_p": first.get("p_spher") or first.get("p-spher"),
+                "F": _pick_key(first, "F"),
+                "p_unc": _pick_key(first, "p-unc", "p_unc"),
+                "p_GG_corr": _pick_key(first, "p-GG-corr", "p_GG_corr"),
+                "eps": _pick_key(first, "eps"),
+                "sphericity_p": _pick_key(first, "p_spher", "p-spher"),
                 "missing_policy": missing_policy,
             }
             n_summary = f"{int(work[scol].nunique())} subjects × {len(levels)} levels (missing={n_miss})"
@@ -639,6 +645,7 @@ def execute_analysis(df: pd.DataFrame, spec: dict[str, Any]) -> dict[str, Any]:
             work["_s"] = work[scol].astype(str)
             work = work[work[scol].notna() & work[gcol].notna() & work["_y"].notna()]
             if fb and fb in work.columns:
+                work = work[work[fb].notna()].copy()
                 work["_b"] = work[fb].astype(str)
                 formula = "_y ~ C(_g) * C(_b)"
             else:
@@ -721,7 +728,22 @@ def execute_analysis(df: pd.DataFrame, spec: dict[str, Any]) -> dict[str, Any]:
             if (work["_y"] < 0).any():
                 return err_response("INVALID_COUNT", "Count values must be non-negative.")
 
-            family = sm.families.NegativeBinomial(alpha=1.0) if "nb" in count_fam or "nbinom" in count_fam else sm.families.Poisson()
+            if count_fam == "nbinom1":
+                return err_response(
+                    "UNSUPPORTED_MODEL",
+                    "Python Statsmodels GLM validator does not support nbinom1. Select R / glmmTMB.",
+                )
+            if count_fam == "poisson":
+                family = sm.families.Poisson()
+            elif count_fam in ("nbinom2", "nb", "nbinom"):
+                family = sm.families.NegativeBinomial(alpha=1.0)
+                warnings.append({
+                    "code": "FIXED_NB_DISPERSION",
+                    "severity": "warning",
+                    "message": "Python Statsmodels GLM NegativeBinomial uses fixed alpha=1.0. Use R / glmmTMB for estimated dispersion.",
+                })
+            else:
+                return err_response("INVALID_OPTIONS", f"Unknown count_family: {count_fam}")
             glm = smf.glm("_y ~ C(_g)", data=work, family=family, offset=offset_arr).fit()
             dispersion = float(glm.pearson_chi2 / glm.df_resid) if glm.df_resid > 0 else None
             ci_df = glm.conf_int(alpha=alpha)
@@ -799,6 +821,17 @@ def execute_analysis(df: pd.DataFrame, spec: dict[str, Any]) -> dict[str, Any]:
 
         # ── Nonlinear regression & Dose-response (4PL logEC50) ────────────
         elif method_id in ("nonlinear_regression", "dose_response"):
+            if method_id == "dose_response" and str(opts.get("drc_model", "LL.4")).upper() == "LL.5":
+                return err_response(
+                    "UNSUPPORTED_MODEL",
+                    "Python SciPy validator supports LL.4 only (no silent downgrade from LL.5). Select R / drc for LL.5.",
+                )
+            gcol_opt = roles.get("group_col") or None
+            if method_id == "dose_response" and gcol_opt and gcol_opt in df.columns and df[gcol_opt].dropna().nunique() > 1:
+                return err_response(
+                    "UNSUPPORTED_MODEL",
+                    "Python SciPy dose_response fits a single curve only (refusing to silently pool groups). Select R / drc for grouped curves.",
+                )
             xcol, ycol = roles["x_col"], roles["y_col"]
             model_name = "ll4" if method_id == "dose_response" else str(opts.get("model_name", "exp_decay"))
             x_is_log = bool(opts.get("x_is_log10", False))
@@ -892,8 +925,14 @@ def execute_analysis(df: pd.DataFrame, spec: dict[str, Any]) -> dict[str, Any]:
             eff_type = str(opts.get("effect_type", "hedges"))
             paired = bool(opts.get("paired", False))
 
-            if paired and scol:
-                gnames, piv, p_warns = _align_paired(df, scol, gcol, vcol)
+            if paired:
+                if not scol or scol not in df.columns:
+                    return err_response("INVALID_OPTIONS", "Paired effect size requires subject_col.")
+                try:
+                    gnames, piv, p_warns = _align_paired(df, scol, gcol, vcol)
+                except ValueError as exc:
+                    code = "DUPLICATE_WITHIN_SUBJECT_REPLICATES" if "DUPLICATE_WITHIN_SUBJECT_REPLICATES" in str(exc) else "INVALID_PAIRED_DATA"
+                    return err_response(code, str(exc))
                 warnings.extend(p_warns)
                 a = piv.iloc[:, 0].to_numpy(dtype=float)
                 b = piv.iloc[:, 1].to_numpy(dtype=float)

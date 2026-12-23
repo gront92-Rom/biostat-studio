@@ -34,8 +34,12 @@ $entry = Join-Path $Root "src\biostat_studio\__main__.py"
 $rScripts = Join-Path $Root "src\biostat_studio\workers\r_scripts"
 $dataArg = "$rScripts;biostat_studio/workers/r_scripts"
 
-& $venvPy -m PyInstaller --noconfirm --clean --onedir --windowed --name "BioStatStudio" --add-data $dataArg --distpath $distDir --workpath $buildDir $entry
+& $venvPy -m PyInstaller --noconfirm --clean --onedir --windowed --name "BioStatStudio" `
+    --hidden-import biostat_studio.workers.python_worker_cli `
+    --hidden-import pingouin --hidden-import statsmodels.formula.api `
+    --add-data $dataArg --distpath $distDir --workpath $buildDir $entry
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 & (Join-Path $PSScriptRoot "self_test.ps1") -Edition "standalone"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "Standalone Edition built at: $distDir\BioStatStudio\BioStatStudio.exe"

@@ -15,6 +15,8 @@ New-Item -ItemType Directory -Force -Path $backupRoot | Out-Null
 
 Write-Host "Backing up current app code to $backupRoot (user DB untouched)..."
 Copy-Item -Recurse -Force (Join-Path $Root "src") (Join-Path $backupRoot "src")
+Copy-Item -Recurse -Force (Join-Path $Root "scripts") (Join-Path $backupRoot "scripts")
+Copy-Item -Recurse -Force (Join-Path $Root "tests") (Join-Path $backupRoot "tests")
 Copy-Item -Force (Join-Path $Root "pyproject.toml"), (Join-Path $Root "requirements.lock") $backupRoot
 if (Test-Path (Join-Path $Root "build_manifest.json")) {
     Copy-Item -Force (Join-Path $Root "build_manifest.json") $backupRoot
@@ -23,6 +25,10 @@ if (Test-Path (Join-Path $Root "build_manifest.json")) {
 if (Test-Path (Join-Path $Root ".git")) {
     $hasRemote = (git remote) -contains $Remote
     if ($hasRemote) {
+        $dirty = git status --porcelain
+        if ($dirty) {
+            throw "Working tree has uncommitted changes — commit or stash before running update.ps1."
+        }
         Write-Host "Pulling $Remote/$Branch..."
         git pull --ff-only $Remote $Branch
         if ($LASTEXITCODE -ne 0) {
