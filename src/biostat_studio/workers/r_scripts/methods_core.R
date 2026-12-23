@@ -89,7 +89,7 @@ run_core_r_method <- function(df, spec, pkg_vers) {
     work <- work[!is.na(work$y) & !is.na(work$g), , drop = FALSE]
     work$g <- droplevels(work$g)
     if (nlevels(work$g) != 2) stop("INVALID_GROUP_COUNT: Mann-Whitney requires 2 groups.")
-    fit <- stats::wilcox.test(y ~ g, data = work, paired = FALSE, alternative = alt, correct = cont, conf.int = FALSE)
+    fit <- stats::wilcox.test(y ~ g, data = work, alternative = alt, correct = cont, conf.int = FALSE)
     metrics <- list(statistic_U = unname(fit$statistic), p_value = fit$p.value, continuity_correction = cont)
     tables <- list(list(title = "R stats::wilcox.test", rows = list(metrics)))
     n_sum <- sprintf("N=%d across 2 groups", nrow(work))
@@ -207,7 +207,7 @@ run_core_r_method <- function(df, spec, pkg_vers) {
     }
     if (length(unique(work$s)) < 2) stop("INSUFFICIENT_N: RM-ANOVA requires >= 2 complete subjects.")
     fit <- afex::aov_car(y ~ Error(s / g), data = work, fun_aggregate = fun_agg, type = 3)
-    av_tbl <- as.data.frame(summary(fit)$univariate.tests)
+    av_tbl <- as.data.frame(fit$anova_table)
     av_tbl <- cbind(term = rownames(av_tbl), av_tbl)
     emm <- emmeans::emmeans(fit, ~ g)
     pairs_df <- as.data.frame(pairs(emm, adjust = if (p_adj == "fdr_bh") "BH" else p_adj))

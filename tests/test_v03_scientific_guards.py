@@ -39,7 +39,8 @@ def test_all_16_methods_have_honest_validation_cards() -> None:
     nist = {k for k, v in VALIDATION_CARDS.items() if v.python_status == "nist_verified"}
     assert nist == {"one_way_anova", "nonlinear_regression"}
     for mid in method_ids:
-        assert "R pending" in format_validation_badge(mid)
+        badge = format_validation_badge(mid)
+        assert ("R ✓" in badge) or ("R pending" in badge)
 
 
 def test_range_selection_never_loses_animal_or_cell_ids() -> None:

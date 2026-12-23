@@ -1,6 +1,6 @@
 {
   "R": {
-    "Version": "4.6.x (template_pending_live_r_install)",
+    "Version": "4.6.2 (2026-10-29)",
     "Repositories": [
       {
         "Name": "CRAN",
@@ -9,18 +9,20 @@
     ]
   },
   "Meta": {
-    "Status": "template_pending_live_r_lock",
-    "Note": "Run scripts/install_r_packages.R once R is installed on Windows, then freeze exact versions via renv::snapshot()."
+    "Status": "live_verified_on_micam_pc_2026-12-23",
+    "InstallPath": "%LOCALAPPDATA%\\Programs\\R\\R-4.6.2",
+    "LibraryPath": "%LOCALAPPDATA%\\R\\win-library\\4.6"
   },
   "Packages": {
-    "jsonlite":   { "Package": "jsonlite",   "Source": "Repository", "Repository": "CRAN", "RequiredFor": "worker IPC" },
-    "car":        { "Package": "car",        "Source": "Repository", "Repository": "CRAN", "RequiredFor": "Type III ANOVA" },
-    "afex":       { "Package": "afex",       "Source": "Repository", "Repository": "CRAN", "RequiredFor": "RM-ANOVA (fun_aggregate=NULL)" },
-    "lme4":       { "Package": "lme4",       "Source": "Repository", "Repository": "CRAN", "RequiredFor": "Mixed-effects models" },
-    "lmerTest":   { "Package": "lmerTest",   "Source": "Repository", "Repository": "CRAN", "RequiredFor": "Satterthwaite/KR df" },
-    "emmeans":    { "Package": "emmeans",    "Source": "Repository", "Repository": "CRAN", "RequiredFor": "Post-hoc multiplicity" },
-    "glmmTMB":    { "Package": "glmmTMB",    "Source": "Repository", "Repository": "CRAN", "RequiredFor": "Count GLMM + offset" },
-    "drc":        { "Package": "drc",        "Source": "Repository", "Repository": "CRAN", "RequiredFor": "4PL/5PL dose-response" },
-    "effectsize": { "Package": "effectsize", "Source": "Repository", "Repository": "CRAN", "RequiredFor": "Hedges g / Cohen d" }
+    "jsonlite":   { "Package": "jsonlite",   "Version": "2.0.0",    "Source": "Repository", "Repository": "CRAN" },
+    "car":        { "Package": "car",        "Version": "3.1.5",    "Source": "Repository", "Repository": "CRAN" },
+    "afex":       { "Package": "afex",       "Version": "1.5.1",    "Source": "Repository", "Repository": "CRAN" },
+    "lme4":       { "Package": "lme4",       "Version": "2.1.0",    "Source": "Repository", "Repository": "CRAN" },
+    "lmerTest":   { "Package": "lmerTest",   "Version": "3.2.1",    "Source": "Repository", "Repository": "CRAN" },
+    "emmeans":    { "Package": "emmeans",    "Version": "2.0.5",    "Source": "Repository", "Repository": "CRAN" },
+    "glmmTMB":    { "Package": "glmmTMB",    "Version": "1.1.15.2", "Source": "Repository", "Repository": "CRAN" },
+    "drc":        { "Package": "drc",        "Version": "4.0.0",    "Source": "Repository", "Repository": "CRAN" },
+    "effectsize": { "Package": "effectsize", "Version": "1.0.3",    "Source": "Repository", "Repository": "CRAN" },
+    "pbkrtest":   { "Package": "pbkrtest",   "Version": "0.5.5",    "Source": "Repository", "Repository": "CRAN" }
   }
 }
