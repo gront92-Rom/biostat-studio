@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -19,6 +20,8 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTreeWidget,
@@ -29,7 +32,7 @@ from PySide6.QtWidgets import (
 
 from biostat_studio.core.config import RuntimeEnvironment
 from biostat_studio.core.dual_view import detect_pseudoreplication
-from biostat_studio.core.models import AnalysisSpec, ColumnMeta, ColumnRole
+from biostat_studio.core.models import AnalysisSpec, ColumnMeta, ColumnRole, TableType
 from biostat_studio.core.registry import (
     MethodDefinition,
     get_method,
@@ -63,6 +66,7 @@ class AnalyzeDialog(QDialog):
         runtime: RuntimeEnvironment,
         scope_label: str = "Entire table",
         selection_bounds: tuple[int, int, int, int] | None = None,
+        table_type: TableType | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -74,14 +78,42 @@ class AnalyzeDialog(QDialog):
         self.runtime = runtime
         self.scope_label = scope_label
         self.selection_bounds = selection_bounds
+        self.table_type = table_type
         self._current_method: MethodDefinition | None = None
         self._role_combos: dict[str, QComboBox] = {}
         self._feature_list: QListWidget | None = None
         self._result_spec: AnalysisSpec | None = None
 
         self.setWindowTitle(f"Analyze data — {table_name}")
-        self.resize(940, 650)
+        self.resize(1040, 740)
         self._build_ui()
+
+    def _choose_default_method_id(self) -> str:
+        grp_col = next((c.name for c in self.structured_cols if c.role in (ColumnRole.GROUP, ColumnRole.FACTOR)), None)
+        rep = detect_pseudoreplication(self.structured_cols, self.structured_rows, condition_col=grp_col)
+        has_offset = any(c.role == ColumnRole.OFFSET for c in self.structured_cols)
+        if self.table_type == TableType.XY:
+            return "nonlinear_regression"
+        if self.table_type == TableType.REPEATED_MEASURES and not rep.is_detected:
+            return "rm_anova"
+        if self.table_type == TableType.NESTED or rep.is_detected:
+            return "count_glmm" if has_offset else "mixed_effects"
+        if self.table_type == TableType.REPEATED_MEASURES:
+            return "rm_anova"
+        if self.table_type == TableType.GROUPED:
+            return "two_way_anova"
+        if self.table_type == TableType.MULTIVARIABLE:
+            return "pca"
+        grp_col_idx = next((i for i, c in enumerate(self.structured_cols) if c.role in (ColumnRole.GROUP, ColumnRole.FACTOR)), None)
+        if grp_col_idx is not None:
+            distinct = {
+                str(r[grp_col_idx])
+                for r in self.structured_rows
+                if grp_col_idx < len(r) and r[grp_col_idx] is not None and str(r[grp_col_idx]).strip() != ""
+            }
+            if 1 <= len(distinct) <= 2:
+                return "ttest_independent"
+        return "one_way_anova"
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -97,7 +129,9 @@ class AnalyzeDialog(QDialog):
         self.method_tree = QTreeWidget()
         self.method_tree.setHeaderHidden(True)
         self.method_tree.setMinimumWidth(275)
+        default_mid = self._choose_default_method_id()
         first_item = None
+        fallback_item = None
         for cat, methods in list_methods_grouped().items():
             cat_item = QTreeWidgetItem([cat])
             cat_item.setFlags(Qt.ItemIsEnabled)
@@ -109,15 +143,19 @@ class AnalyzeDialog(QDialog):
                 mi = QTreeWidgetItem([m.title])
                 mi.setData(0, Qt.UserRole, m.method_id)
                 cat_item.addChild(mi)
-                if first_item is None and m.method_id == "one_way_anova":
+                if m.method_id == default_mid:
                     first_item = mi
+                if fallback_item is None and m.method_id == "one_way_anova":
+                    fallback_item = mi
             cat_item.setExpanded(True)
+        if first_item is None:
+            first_item = fallback_item
         self.method_tree.currentItemChanged.connect(self._on_method_selected)
         splitter.addWidget(self.method_tree)
 
         right = QWidget()
         rlay = QVBoxLayout(right)
-        rlay.setContentsMargins(10, 0, 0, 0)
+        rlay.setContentsMargins(10, 4, 12, 6)
 
         name_row = QFormLayout()
         self.name_edit = QLineEdit()
@@ -142,11 +180,13 @@ class AnalyzeDialog(QDialog):
 
         self.desc_lbl = QLabel("")
         self.desc_lbl.setWordWrap(True)
+        self.desc_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.desc_lbl.setStyleSheet("color: #4b5d70; font-size: 12px;")
         rlay.addWidget(self.desc_lbl)
 
         self.val_badge_lbl = QLabel("")
         self.val_badge_lbl.setWordWrap(True)
+        self.val_badge_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.val_badge_lbl.setStyleSheet(
             "background: #eef4fa; border: 1px solid #c3d7ea; color: #1e4163; border-radius: 6px; padding: 4px 8px; margin-bottom: 5px; font-size: 11.5px; font-weight: 600;"
         )
@@ -156,9 +196,12 @@ class AnalyzeDialog(QDialog):
         eng_box = QGroupBox("Statistical engine (explicit — no silent fallback)")
         eng_form = QFormLayout(eng_box)
         self.engine_combo = QComboBox()
+        self.engine_combo.setMinimumContentsLength(12)
+        self.engine_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.engine_combo.currentIndexChanged.connect(self._update_engine_hint)
         self.engine_hint = QLabel("")
         self.engine_hint.setWordWrap(True)
+        self.engine_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.engine_hint.setStyleSheet("font-size: 12px;")
         eng_form.addRow("Engine:", self.engine_combo)
         eng_form.addRow("", self.engine_hint)
@@ -177,14 +220,25 @@ class AnalyzeDialog(QDialog):
         p_lay.addWidget(self.param_stack)
         rlay.addWidget(param_box)
 
-        # Live pseudoreplication banner
+        # Live pseudoreplication banner + explicit biological-unit mean summary option
         self.pseudo_lbl = QLabel("")
         self.pseudo_lbl.setWordWrap(True)
+        self.pseudo_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         rlay.addWidget(self.pseudo_lbl)
+        self.bio_unit_summary_chk = QCheckBox(
+            "Summarize to biological-unit means (1 mean per Animal/Donor/Patient — SuperPlot diamonds, logged in Methods)"
+        )
+        self.bio_unit_summary_chk.setChecked(False)
+        rlay.addWidget(self.bio_unit_summary_chk)
         rlay.addStretch(1)
 
-        splitter.addWidget(right)
-        splitter.setSizes([280, 640])
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        right_scroll.setFrameShape(QFrame.NoFrame)
+        right_scroll.setWidget(right)
+        splitter.addWidget(right_scroll)
+        splitter.setSizes([275, 735])
         root.addWidget(splitter, 1)
 
         btn_row = QHBoxLayout()
@@ -241,6 +295,8 @@ class AnalyzeDialog(QDialog):
         p_aov = QWidget()
         fa = QFormLayout(p_aov)
         self.ss_type_combo = QComboBox()
+        self.ss_type_combo.setMinimumContentsLength(12)
+        self.ss_type_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.ss_type_combo.addItem("Type III SS (sum-to-zero contrasts, Prism-compatible)", 3)
         self.ss_type_combo.addItem("Type II SS", 2)
         self.ss_type_combo.addItem("Type I SS (sequential)", 1)
@@ -253,6 +309,8 @@ class AnalyzeDialog(QDialog):
         p_rm = QWidget()
         fr = QFormLayout(p_rm)
         self.rm_missing_combo = QComboBox()
+        self.rm_missing_combo.setMinimumContentsLength(12)
+        self.rm_missing_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.rm_missing_combo.addItem("Fail loudly on missing values (recommended)", "error")
         self.rm_missing_combo.addItem("Explicitly drop incomplete subjects (listwise)", "listwise_drop")
         self.rm_missing_combo.addItem("Require explicit switch to Mixed-effects", "explicit_mixed_effects")
@@ -271,6 +329,8 @@ class AnalyzeDialog(QDialog):
         self.reml_chk = QCheckBox("Use REML estimation (unchecked = ML for nested model comparison)")
         self.reml_chk.setChecked(True)
         self.ddf_combo = QComboBox()
+        self.ddf_combo.setMinimumContentsLength(12)
+        self.ddf_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.ddf_combo.addItem("Satterthwaite (R lmerTest)", "Satterthwaite")
         self.ddf_combo.addItem("Kenward–Roger (R pbkrtest, small N)", "Kenward-Roger")
         fl.addRow("Estimation:", self.reml_chk)
@@ -282,6 +342,8 @@ class AnalyzeDialog(QDialog):
         p_cnt = QWidget()
         fc = QFormLayout(p_cnt)
         self.count_fam_combo = QComboBox()
+        self.count_fam_combo.setMinimumContentsLength(12)
+        self.count_fam_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.count_fam_combo.addItem("Negative Binomial (nbinom2)", "nbinom2")
         self.count_fam_combo.addItem("Poisson", "poisson")
         self.count_fam_combo.addItem("Negative Binomial (nbinom1, R)", "nbinom1")
@@ -304,11 +366,16 @@ class AnalyzeDialog(QDialog):
         # Curve fitting / Dose-response page
         p_fit = QWidget()
         ff = QFormLayout(p_fit)
+        self._fit_form = ff
         self.nonlin_combo = QComboBox()
+        self.nonlin_combo.setMinimumContentsLength(12)
+        self.nonlin_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.nonlin_combo.addItem("One-phase exponential decay", "exp_decay")
         self.nonlin_combo.addItem("4PL Hill / logEC50", "hill_4pl")
         self.nonlin_combo.addItem("Linear OLS (Y = a + b·X)", "linear")
         self.drc_model_combo = QComboBox()
+        self.drc_model_combo.setMinimumContentsLength(12)
+        self.drc_model_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.drc_model_combo.addItem("LL.4 (4-parameter log-logistic)", "LL.4")
         self.drc_model_combo.addItem("LL.5 (5-parameter asymmetric, R drc)", "LL.5")
         self.logx_chk = QCheckBox("X values are already log10(dose)")
@@ -394,6 +461,8 @@ class AnalyzeDialog(QDialog):
                 self.roles_form.addRow("Numeric features:", lw)
                 continue
             combo = QComboBox()
+            combo.setMinimumContentsLength(12)
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
             is_req = rk in m.required_roles
             if not is_req:
                 combo.addItem("(none)", "")
@@ -426,10 +495,11 @@ class AnalyzeDialog(QDialog):
             self.mult_combo.clear()
             for adj in m.allowed_multiplicity:
                 self.mult_combo.addItem(adj, adj)
-        self.nonlin_combo.setVisible(m.method_id == "nonlinear_regression")
-        self.drc_model_combo.setVisible(m.method_id == "dose_response")
-        self.logx_chk.setVisible(m.method_id == "dose_response")
+        self._fit_form.setRowVisible(self.nonlin_combo, m.method_id == "nonlinear_regression")
+        self._fit_form.setRowVisible(self.drc_model_combo, m.method_id == "dose_response")
+        self._fit_form.setRowVisible(self.logx_chk, m.method_id == "dose_response")
         self.allow_agg_chk.setChecked(False)
+        self.bio_unit_summary_chk.setChecked(False)
         self._update_pseudo_banner()
 
     def _auto_select_role(self, combo: QComboBox, role_key: str) -> None:
@@ -458,6 +528,31 @@ class AnalyzeDialog(QDialog):
                                 continue
                         combo.setCurrentIndex(i)
                         return
+        if role_key == "x_col":
+            row_id_idx = -1
+            for i in range(combo.count()):
+                cname = combo.itemData(i)
+                if not cname:
+                    continue
+                col_idx = next((idx for idx, c in enumerate(self.structured_cols) if c.name == cname), -1)
+                if col_idx < 0:
+                    continue
+                col = self.structured_cols[col_idx]
+                if col.role == ColumnRole.VALUE:
+                    continue
+                has_num = False
+                for r in self.structured_rows[:50]:
+                    if col_idx < len(r) and isinstance(r[col_idx], (int, float)):
+                        has_num = True
+                        break
+                if has_num:
+                    if cname == "Row_ID":
+                        row_id_idx = i
+                    else:
+                        combo.setCurrentIndex(i)
+                        return
+            if row_id_idx >= 0:
+                combo.setCurrentIndex(row_id_idx)
 
     def _update_engine_hint(self) -> None:
         if not self._current_method:
@@ -478,6 +573,10 @@ class AnalyzeDialog(QDialog):
     def _update_pseudo_banner(self) -> None:
         subj = self._role_combos["subject_col"].currentData() if "subject_col" in self._role_combos else None
         grp = self._role_combos["group_col"].currentData() if "group_col" in self._role_combos else None
+        has_subj_col = bool(subj) or any(c.role == ColumnRole.SUBJECT for c in self.structured_cols)
+        self.bio_unit_summary_chk.setEnabled(has_subj_col)
+        if not has_subj_col:
+            self.bio_unit_summary_chk.setChecked(False)
         rep = detect_pseudoreplication(self.structured_cols, self.structured_rows, subj or None, None, grp or None)
         if rep.is_detected:
             self.pseudo_lbl.setStyleSheet(
@@ -541,6 +640,14 @@ class AnalyzeDialog(QDialog):
         elif m.method_id == "pca":
             opts["scale"] = self.pca_scale_chk.isChecked()
             opts["ddof"] = int(self.pca_ddof_combo.currentData())
+
+        if self.bio_unit_summary_chk.isChecked():
+            summary_subj = roles.get("subject_col") or next(
+                (c.name for c in self.structured_cols if c.role == ColumnRole.SUBJECT), None
+            )
+            if summary_subj:
+                opts["summarize_by_subject_mean"] = True
+                opts["summary_subject_col"] = summary_subj
 
         return AnalysisSpec(
             analysis_id="",

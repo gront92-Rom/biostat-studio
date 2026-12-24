@@ -69,7 +69,7 @@ run_bio_r_method <- function(df, spec, pkg_vers) {
     sm <- as.data.frame(summary(fit)$coefficients)
     sm <- cbind(param = rownames(sm), sm)
     tables <- list(list(title = sprintf("drc::drm (%s)", fct_name), rows = df_to_rows(sm)))
-    metrics <- list(model = fct_name, x_is_log10 = x_is_log, grouped = has_grp, n_points = nrow(work))
+    metrics <- list(model = fct_name, x_is_log10 = x_is_log, grouped = has_grp, n_points = nrow(work), x_min = min(work$x), x_max = max(work$x))
     n_sum <- sprintf("%d XY points", nrow(work))
 
   } else if (m == "nonlinear_regression") {
@@ -84,7 +84,7 @@ run_bio_r_method <- function(df, spec, pkg_vers) {
       co <- as.data.frame(summary(fit)$coefficients)
       co <- cbind(param = c("intercept", "slope"), co)
       tables <- list(list(title = "R stats::lm (linear)", rows = df_to_rows(co)))
-      metrics <- list(model = "linear", r_squared = summary(fit)$r.squared, n_points = nrow(work))
+      metrics <- list(model = "linear", r_squared = summary(fit)$r.squared, n_points = nrow(work), x_min = min(work$x), x_max = max(work$x))
     } else if (model_name == "exp_decay") {
       dx <- diff(range(work$x))
       if (dx <= 0) stop("INVALID_OPTIONS: X values must vary for exponential decay fit.")
@@ -97,7 +97,7 @@ run_bio_r_method <- function(df, spec, pkg_vers) {
       co <- as.data.frame(summary(fit)$coefficients)
       co <- cbind(param = c("Plateau", "Y0", "K"), co[c("plateau", "y0", "k"), , drop = FALSE])
       tables <- list(list(title = "R stats::nls (exp_decay)", rows = df_to_rows(co)))
-      metrics <- list(model = "exp_decay", n_points = nrow(work))
+      metrics <- list(model = "exp_decay", n_points = nrow(work), x_min = min(work$x), x_max = max(work$x))
     } else {
       stop(sprintf("UNSUPPORTED_MODEL: R nls worker does not support model_name='%s' (use 'linear' or 'exp_decay', or dose_response for 4PL).", model_name))
     }

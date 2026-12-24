@@ -55,6 +55,11 @@ def generate_methods_text(
         warn_notes_en = f" Explicit aggregation before modeling was applied as configured: {agg_warns[0].get('message', '')}"
         warn_notes_ru = f" До моделирования была явно применена агрегация по настройке пользователя: {agg_warns[0].get('message', '')}"
 
+    bio_warns = [w for w in warnings if w.get("code") == "BIOLOGICAL_UNIT_MEAN_SUMMARY"]
+    if bio_warns:
+        warn_notes_en += f" {bio_warns[0].get('message', '')}"
+        warn_notes_ru += f" {bio_warns[0].get('message', '')}"
+
     excl_warns = [w for w in warnings if w.get("code") == "PRISM_EXCLUDED_MASKED"]
     if excl_warns:
         warn_notes_en += f" {excl_warns[0].get('message', '')}"

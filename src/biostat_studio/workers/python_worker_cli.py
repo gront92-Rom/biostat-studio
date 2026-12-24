@@ -845,6 +845,11 @@ def execute_analysis(df: pd.DataFrame, spec: dict[str, Any]) -> dict[str, Any]:
             if len(x) < 4:
                 return err_response("INSUFFICIENT_N", f"Curve fitting requires >= 4 valid XY points, got {len(x)}.")
 
+            x_min_val = float(np.min(x))
+            x_max_val = float(np.max(x))
+            n_grid = 80
+            fit_curve: dict[str, Any] | None = None
+
             if model_name in ("ll4", "hill_4pl"):
                 if not x_is_log:
                     if (x <= 0).any():
@@ -862,21 +867,63 @@ def execute_analysis(df: pd.DataFrame, spec: dict[str, Any]) -> dict[str, Any]:
                 yhat = fn(lx, *popt)
                 dof = max(len(y) - len(popt), 1)
                 t_crit = float(stats.t.ppf(0.5 + conf / 2.0, dof))
-                se = np.sqrt(np.maximum(np.diag(pcov), 0.0))
+                cov_finite = bool(np.all(np.isfinite(pcov)))
+                se = np.sqrt(np.maximum(np.diag(pcov), 0.0)) if cov_finite else np.full(len(popt), np.nan)
                 param_rows = [
-                    {"param": nm, "estimate": float(pv), "se": float(sv), "ci_low": float(pv - t_crit * sv), "ci_high": float(pv + t_crit * sv)}
+                    {
+                        "param": nm,
+                        "estimate": float(pv),
+                        "se": _safe_float(sv),
+                        "ci_low": _safe_float(pv - t_crit * sv) if np.isfinite(sv) else None,
+                        "ci_high": _safe_float(pv + t_crit * sv) if np.isfinite(sv) else None,
+                    }
                     for nm, pv, sv in zip(names, popt, se)
                 ]
+                # Delta-method confidence band over observed [x_min, x_max]
+                if not x_is_log and x_min_val > 0:
+                    lx_g = np.linspace(float(np.log10(x_min_val)), float(np.log10(x_max_val)), n_grid)
+                    xg_out = np.power(10.0, lx_g)
+                else:
+                    lx_g = np.linspace(float(np.min(lx)), float(np.max(lx)), n_grid)
+                    xg_out = lx_g
+                yg = fn(lx_g, *popt)
+                ci_lo_arr: list[float] | None = None
+                ci_hi_arr: list[float] | None = None
+                if cov_finite:
+                    jac = np.zeros((len(lx_g), len(popt)), dtype=float)
+                    for j in range(len(popt)):
+                        step = max(abs(float(popt[j])) * 1e-6, 1e-7)
+                        p_plus = popt.copy()
+                        p_minus = popt.copy()
+                        p_plus[j] += step
+                        p_minus[j] -= step
+                        jac[:, j] = (fn(lx_g, *p_plus) - fn(lx_g, *p_minus)) / (2.0 * step)
+                    var_y = np.einsum("ij,jk,ik->i", jac, pcov, jac)
+                    if np.all(np.isfinite(var_y)):
+                        se_y = np.sqrt(np.maximum(var_y, 0.0))
+                        ci_lo_arr = [float(v) for v in (yg - t_crit * se_y)]
+                        ci_hi_arr = [float(v) for v in (yg + t_crit * se_y)]
+                fit_curve = {
+                    "x": [float(v) for v in xg_out],
+                    "y": [float(v) for v in yg],
+                    "ci_low": ci_lo_arr,
+                    "ci_high": ci_hi_arr,
+                }
                 log_ec50 = float(popt[2])
                 log_se = float(se[2])
                 metrics = {
                     "model": "LL.4 (logEC50 parameterization)",
                     "EC50": float(10.0 ** log_ec50),
                     "log10_EC50": log_ec50,
-                    "EC50_ci_low": float(10.0 ** (log_ec50 - t_crit * log_se)),
-                    "EC50_ci_high": float(10.0 ** (log_ec50 + t_crit * log_se)),
+                    "EC50_ci_low": float(10.0 ** (log_ec50 - t_crit * log_se)) if np.isfinite(log_se) else None,
+                    "EC50_ci_high": float(10.0 ** (log_ec50 + t_crit * log_se)) if np.isfinite(log_se) else None,
                     "r_squared": _safe_float(1.0 - np.sum((y - yhat) ** 2) / max(np.sum((y - np.mean(y)) ** 2), 1e-30)),
                     "n_points": len(y),
+                    "x_min": x_min_val,
+                    "x_max": x_max_val,
+                    "x_is_log10": bool(x_is_log),
+                    "confidence_level": float(conf),
+                    "fit_curve": fit_curve,
                 }
             elif model_name == "exp_decay":
                 def fn_exp(xv: np.ndarray, y0: float, plateau: float, k: float) -> np.ndarray:
@@ -888,24 +935,105 @@ def execute_analysis(df: pd.DataFrame, spec: dict[str, Any]) -> dict[str, Any]:
                 yhat = fn_exp(x, *popt)
                 dof = max(len(y) - len(popt), 1)
                 t_crit = float(stats.t.ppf(0.5 + conf / 2.0, dof))
-                se = np.sqrt(np.maximum(np.diag(pcov), 0.0))
+                cov_finite = bool(np.all(np.isfinite(pcov)))
+                se = np.sqrt(np.maximum(np.diag(pcov), 0.0)) if cov_finite else np.full(len(popt), np.nan)
                 param_rows = [
-                    {"param": nm, "estimate": float(pv), "se": float(sv), "ci_low": float(pv - t_crit * sv), "ci_high": float(pv + t_crit * sv)}
+                    {
+                        "param": nm,
+                        "estimate": float(pv),
+                        "se": _safe_float(sv),
+                        "ci_low": _safe_float(pv - t_crit * sv) if np.isfinite(sv) else None,
+                        "ci_high": _safe_float(pv + t_crit * sv) if np.isfinite(sv) else None,
+                    }
                     for nm, pv, sv in zip(names, popt, se)
                 ]
+                xg_out = np.linspace(x_min_val, x_max_val, n_grid)
+                yg = fn_exp(xg_out, *popt)
+                ci_lo_arr = None
+                ci_hi_arr = None
+                if cov_finite:
+                    jac = np.zeros((len(xg_out), len(popt)), dtype=float)
+                    for j in range(len(popt)):
+                        step = max(abs(float(popt[j])) * 1e-6, 1e-7)
+                        p_plus = popt.copy()
+                        p_minus = popt.copy()
+                        p_plus[j] += step
+                        p_minus[j] -= step
+                        jac[:, j] = (fn_exp(xg_out, *p_plus) - fn_exp(xg_out, *p_minus)) / (2.0 * step)
+                    var_y = np.einsum("ij,jk,ik->i", jac, pcov, jac)
+                    if np.all(np.isfinite(var_y)):
+                        se_y = np.sqrt(np.maximum(var_y, 0.0))
+                        ci_lo_arr = [float(v) for v in (yg - t_crit * se_y)]
+                        ci_hi_arr = [float(v) for v in (yg + t_crit * se_y)]
+                fit_curve = {
+                    "x": [float(v) for v in xg_out],
+                    "y": [float(v) for v in yg],
+                    "ci_low": ci_lo_arr,
+                    "ci_high": ci_hi_arr,
+                }
                 metrics = {
                     "model": "One-phase exponential decay",
                     "half_life": _safe_float(math.log(2.0) / popt[2]) if popt[2] > 0 else None,
                     "r_squared": _safe_float(1.0 - np.sum((y - yhat) ** 2) / max(np.sum((y - np.mean(y)) ** 2), 1e-30)),
                     "n_points": len(y),
+                    "x_min": x_min_val,
+                    "x_max": x_max_val,
+                    "x_is_log10": bool(x_is_log),
+                    "confidence_level": float(conf),
+                    "fit_curve": fit_curve,
                 }
             elif model_name == "linear":
                 lr = stats.linregress(x, y)
+                dof = max(len(x) - 2, 1)
+                t_crit = float(stats.t.ppf(0.5 + conf / 2.0, dof))
+                i_se = float(lr.intercept_stderr)
+                s_se = float(lr.stderr)
                 param_rows = [
-                    {"param": "intercept", "estimate": float(lr.intercept), "se": float(lr.intercept_stderr)},
-                    {"param": "slope", "estimate": float(lr.slope), "se": float(lr.stderr)},
+                    {
+                        "param": "intercept",
+                        "estimate": float(lr.intercept),
+                        "se": i_se,
+                        "ci_low": _safe_float(float(lr.intercept) - t_crit * i_se),
+                        "ci_high": _safe_float(float(lr.intercept) + t_crit * i_se),
+                    },
+                    {
+                        "param": "slope",
+                        "estimate": float(lr.slope),
+                        "se": s_se,
+                        "ci_low": _safe_float(float(lr.slope) - t_crit * s_se),
+                        "ci_high": _safe_float(float(lr.slope) + t_crit * s_se),
+                    },
                 ]
-                metrics = {"model": "Linear OLS", "r_squared": float(lr.rvalue ** 2), "p_value": float(lr.pvalue), "n_points": len(y)}
+                xg_out = np.linspace(x_min_val, x_max_val, n_grid)
+                yg = float(lr.intercept) + float(lr.slope) * xg_out
+                yhat = float(lr.intercept) + float(lr.slope) * x
+                s_e = float(np.sqrt(np.sum((y - yhat) ** 2) / dof))
+                x_bar = float(np.mean(x))
+                sxx = float(np.sum((x - x_bar) ** 2))
+                if sxx > 0:
+                    se_y = s_e * np.sqrt((1.0 / len(x)) + ((xg_out - x_bar) ** 2) / sxx)
+                    ci_lo_arr = [float(v) for v in (yg - t_crit * se_y)]
+                    ci_hi_arr = [float(v) for v in (yg + t_crit * se_y)]
+                else:
+                    ci_lo_arr = None
+                    ci_hi_arr = None
+                fit_curve = {
+                    "x": [float(v) for v in xg_out],
+                    "y": [float(v) for v in yg],
+                    "ci_low": ci_lo_arr,
+                    "ci_high": ci_hi_arr,
+                }
+                metrics = {
+                    "model": "Linear OLS",
+                    "r_squared": float(lr.rvalue ** 2),
+                    "p_value": float(lr.pvalue),
+                    "n_points": len(y),
+                    "x_min": x_min_val,
+                    "x_max": x_max_val,
+                    "x_is_log10": bool(x_is_log),
+                    "confidence_level": float(conf),
+                    "fit_curve": fit_curve,
+                }
             else:
                 return err_response("INVALID_OPTION", f"Unsupported nonlinear model: {model_name}")
 

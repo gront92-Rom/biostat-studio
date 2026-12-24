@@ -23,6 +23,7 @@ from biostat_studio.core.models import (
 def spreadsheet_to_structured(
     table: TableData,
     drop_missing_values: bool = False,
+    drop_empty_value_cols: bool = True,
 ) -> tuple[list[ColumnMeta], list[list[Any]]]:
     """Convert a wide Prism-style table into tidy long format.
 
@@ -30,6 +31,11 @@ def spreadsheet_to_structured(
     `OFFSET`, `TIME_OR_DOSE`) are preserved on every emitted row.
     Value columns (`VALUE`) are melted into `Condition` (and `Factor_1`, if
     grouped headers exist) + `Value`.
+
+    When ``drop_empty_value_cols=True`` and multiple ``VALUE`` columns exist,
+    completely blank template columns (100% ``None``) are omitted as long as at
+    least one ``VALUE`` column contains data. Missing cells inside active
+    columns are ALWAYS preserved unless ``drop_missing_values=True``.
     """
     # If table is already long-format (has GROUP/FACTOR + at most 1 VALUE column), pass through directly
     id_indices = [i for i, c in enumerate(table.columns) if c.role != ColumnRole.VALUE]
@@ -38,6 +44,15 @@ def spreadsheet_to_structured(
     has_explicit_group = any(table.columns[i].role in (ColumnRole.GROUP, ColumnRole.FACTOR) for i in id_indices)
     if has_explicit_group and len(val_indices) <= 1:
         return list(table.columns), [list(r) for r in table.rows]
+
+    if drop_empty_value_cols and len(val_indices) > 1:
+        non_empty = [
+            i
+            for i in val_indices
+            if any((i < len(r) and r[i] is not None) for r in table.rows)
+        ]
+        if non_empty:
+            val_indices = non_empty
 
     has_group_headers = any(bool(table.columns[i].group_header.strip()) for i in val_indices)
     has_sub_headers = any(bool(table.columns[i].subgroup_header.strip()) for i in val_indices)

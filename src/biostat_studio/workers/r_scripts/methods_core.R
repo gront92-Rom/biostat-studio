@@ -53,6 +53,7 @@ run_core_r_method <- function(df, spec, pkg_vers) {
     fit <- stats::t.test(y ~ g, data = work, var.equal = eq, alternative = alt, conf.level = conf)
     metrics <- list(
       test = if (eq) "Student t-test" else "Welch t-test",
+      comparison = paste(levels(work$g)[1], "vs", levels(work$g)[2]),
       statistic_t = unname(fit$statistic),
       df = unname(fit$parameter),
       p_value = fit$p.value,
@@ -75,7 +76,8 @@ run_core_r_method <- function(df, spec, pkg_vers) {
     wide <- wide[stats::complete.cases(wide), , drop = FALSE]
     if (ncol(wide) != 3) stop("INVALID_GROUP_COUNT: Paired t-test requires 2 conditions.")
     fit <- stats::t.test(wide[[2]], wide[[3]], paired = TRUE, alternative = alt, conf.level = conf)
-    metrics <- list(statistic_t = unname(fit$statistic), df = unname(fit$parameter), p_value = fit$p.value,
+    metrics <- list(comparison = paste(sub("^y\\.", "", names(wide)[2]), "vs", sub("^y\\.", "", names(wide)[3])),
+                    statistic_t = unname(fit$statistic), df = unname(fit$parameter), p_value = fit$p.value,
                     mean_diff = unname(fit$estimate), ci_low = fit$conf.int[1], ci_high = fit$conf.int[2], n_pairs = nrow(wide))
     tables <- list(list(title = "R stats::t.test (paired)", rows = list(metrics)))
     n_sum <- sprintf("%d complete pairs", nrow(wide))
@@ -90,7 +92,7 @@ run_core_r_method <- function(df, spec, pkg_vers) {
     work$g <- droplevels(work$g)
     if (nlevels(work$g) != 2) stop("INVALID_GROUP_COUNT: Mann-Whitney requires 2 groups.")
     fit <- stats::wilcox.test(y ~ g, data = work, alternative = alt, correct = cont, conf.int = FALSE)
-    metrics <- list(statistic_U = unname(fit$statistic), p_value = fit$p.value, continuity_correction = cont)
+    metrics <- list(comparison = paste(levels(work$g)[1], "vs", levels(work$g)[2]), statistic_U = unname(fit$statistic), p_value = fit$p.value, continuity_correction = cont)
     tables <- list(list(title = "R stats::wilcox.test", rows = list(metrics)))
     n_sum <- sprintf("N=%d across 2 groups", nrow(work))
 
@@ -108,7 +110,7 @@ run_core_r_method <- function(df, spec, pkg_vers) {
       stop(sprintf("INVALID_OPTIONS: R stats::wilcox.test does not support zero_method='%s' (use 'wilcox' or Python SciPy).", o$zero_method))
     }
     fit <- stats::wilcox.test(wd[[2]], wd[[3]], paired = TRUE, alternative = alt)
-    metrics <- list(statistic_W = unname(fit$statistic), p_value = fit$p.value, n_pairs = nrow(wd))
+    metrics <- list(comparison = paste(sub("^y\\.", "", names(wd)[2]), "vs", sub("^y\\.", "", names(wd)[3])), statistic_W = unname(fit$statistic), p_value = fit$p.value, n_pairs = nrow(wd))
     tables <- list(list(title = "R stats::wilcox.test (paired)", rows = list(metrics)))
     n_sum <- sprintf("%d complete pairs", nrow(wd))
 

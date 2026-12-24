@@ -1,6 +1,7 @@
 """Multi-panel publication Figure Layout composer (A, B, C, D).
 
-Refuses publication export if any panel assigned to a stale/errored analysis is included.
+Uses the dedicated `compact_85mm` typographic preset per panel and refuses
+publication export if any active panel is stale, errored, or structurally blocked.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from typing import Any
 
 import matplotlib
 matplotlib.use("QtAgg")
+import matplotlib as mpl
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PySide6.QtWidgets import (
@@ -23,23 +25,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from biostat_studio.ui.graph_view import render_plot_to_axes
+from biostat_studio.ui.plot_engine import JOURNAL_RC, PlotReport, render_plot_to_axes
 
 
 class LayoutView(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        # list of dicts: {id, title, cols, rows, ptype, is_stale, has_error}
         self._sources: list[dict[str, Any]] = []
         self._combos: list[QComboBox] = []
+        self._panel_reports: list[tuple[str, PlotReport]] = []
 
         root = QVBoxLayout(self)
         top = QHBoxLayout()
         top.addWidget(QLabel("Grid:"))
         self.grid_combo = QComboBox()
-        self.grid_combo.addItem("2 × 2 (Panels A–D)", (2, 2))
-        self.grid_combo.addItem("1 × 2 (Panels A–B)", (1, 2))
-        self.grid_combo.addItem("2 × 1 (Panels A–B)", (2, 1))
+        self.grid_combo.addItem("2 × 2 (Panels A–D, 175 mm)", (2, 2))
+        self.grid_combo.addItem("1 × 2 (Panels A–B, 175 mm)", (1, 2))
+        self.grid_combo.addItem("2 × 1 (Panels A–B, 85 mm)", (2, 1))
         self.grid_combo.currentIndexChanged.connect(self.render)
         top.addWidget(self.grid_combo)
 
@@ -49,12 +51,15 @@ class LayoutView(QWidget):
 
         self.btn_svg = QPushButton("Export Layout SVG")
         self.btn_pdf = QPushButton("Export Layout PDF")
+        self.btn_png = QPushButton("Export Layout PNG (600 dpi)")
         self.btn_tiff = QPushButton("Export Layout TIFF (300 dpi)")
         self.btn_svg.clicked.connect(lambda: self.export_layout("svg"))
         self.btn_pdf.clicked.connect(lambda: self.export_layout("pdf"))
+        self.btn_png.clicked.connect(lambda: self.export_layout("png"))
         self.btn_tiff.clicked.connect(lambda: self.export_layout("tiff"))
         top.addWidget(self.btn_svg)
         top.addWidget(self.btn_pdf)
+        top.addWidget(self.btn_png)
         top.addWidget(self.btn_tiff)
         root.addLayout(top)
 
@@ -68,9 +73,15 @@ class LayoutView(QWidget):
             self._combos.append(cb)
         root.addLayout(pick_row)
 
-        self.fig = Figure(figsize=(8.6, 5.6), dpi=105, facecolor="#ffffff")
+        self.fig = Figure(figsize=(175.0 / 25.4, 130.0 / 25.4), dpi=105, facecolor="#ffffff", layout="constrained")
         self.canvas = FigureCanvasQTAgg(self.fig)
         root.addWidget(self.canvas, 1)
+
+    def _layout_size_mm(self) -> tuple[float, float]:
+        nrows, ncols = self.grid_combo.currentData()
+        width_mm = 175.0 if ncols == 2 else 85.0
+        height_mm = 132.0 if nrows == 2 else 68.0
+        return width_mm, height_mm
 
     def set_sources(self, sources: list[dict[str, Any]]) -> None:
         self._sources = sources
@@ -101,55 +112,123 @@ class LayoutView(QWidget):
             out.append(by_id.get(sid) if sid else None)
         return out
 
-    def _check_blocked(self) -> str | None:
+    def _check_blocked(self) -> list[str]:
+        issues: list[str] = []
         for p in self._active_panels():
             if not p:
                 continue
             if p.get("has_error"):
-                return f"Panel '{p['title']}' has an errored analysis."
+                issues.append(f"Panel '{p['title']}' has an errored analysis.")
             if p.get("is_stale"):
-                return f"Panel '{p['title']}' is STALE — re-run before exporting layout."
-        return None
+                issues.append(f"Panel '{p['title']}' is STALE — re-run before exporting layout.")
+        for label, rep in self._panel_reports:
+            for bi in rep.blocking_issues:
+                issues.append(f"Panel {label}: {bi}")
+        return issues
 
-    def render(self) -> None:
-        self.fig.clear()
+    def _render_into_figure(self, fig: Figure) -> tuple[list[dict[str, Any] | None], list[tuple[str, PlotReport]]]:
+        fig.clear()
         nrows, ncols = self.grid_combo.currentData()
         panels = self._active_panels()
         letters = ("A", "B", "C", "D")
+        reports: list[tuple[str, PlotReport]] = []
         for i, src in enumerate(panels):
-            ax = self.fig.add_subplot(nrows, ncols, i + 1)
-            ax.text(-0.14, 1.07, letters[i], transform=ax.transAxes, fontsize=13, fontweight="bold", color="#16202a")
+            ax = fig.add_subplot(nrows, ncols, i + 1)
+            ax.text(
+                -0.14,
+                1.08,
+                letters[i],
+                transform=ax.transAxes,
+                fontsize=8.0,
+                fontweight="bold",
+                color="#111827",
+                va="bottom",
+                ha="left",
+            )
             if src is None:
                 ax.axis("off")
-                ax.text(0.5, 0.5, f"Panel {letters[i]} (empty)", ha="center", va="center", color="#94a3b8")
+                ax.text(0.5, 0.5, f"Panel {letters[i]} (empty)", ha="center", va="center", color="#94a3b8", fontsize=8.0)
             else:
-                render_plot_to_axes(
+                merged_style = dict(src.get("style") or {})
+                merged_style["preset"] = "compact_85mm"
+                merged_style["compact"] = True
+                merged_style.pop("proofing", None)
+                rep = render_plot_to_axes(
                     ax,
                     src["title"],
                     src["cols"],
                     src["rows"],
                     src.get("ptype", "grouped_scatter"),
-                    style={"compact": True},
+                    style=merged_style,
+                    verified_fit=src.get("verified_fit"),
+                    stat_brackets=src.get("stat_brackets"),
                 )
-        blocked = self._check_blocked()
-        for b in (self.btn_svg, self.btn_pdf, self.btn_tiff):
-            b.setEnabled(blocked is None and any(p is not None for p in panels))
-        if blocked:
-            self.status_lbl.setText(f"EXPORT BLOCKED: {blocked}")
+                reports.append((letters[i], rep))
+        return panels, reports
+
+    def render(self) -> None:
+        w_mm, h_mm = self._layout_size_mm()
+        self.fig.set_size_inches(w_mm / 25.4, h_mm / 25.4, forward=False)
+        panels, reports = self._render_into_figure(self.fig)
+        self._panel_reports = reports
+
+        blocking = self._check_blocked()
+        warnings = [f"Panel {lbl}: {w}" for lbl, rep in reports for w in rep.warnings]
+        has_any = any(p is not None for p in panels)
+        for b in (self.btn_svg, self.btn_pdf, self.btn_png, self.btn_tiff):
+            b.setEnabled(not blocking and has_any)
+        if blocking:
+            first = blocking[0]
+            if len(first) > 74:
+                first = first[:71] + "…"
+            self.status_lbl.setText(f"EXPORT BLOCKED: {first}")
             self.status_lbl.setStyleSheet("color: #8f2f21; font-weight: 600; font-size: 12px;")
+            self.status_lbl.setToolTip("\n".join(blocking))
+        elif warnings:
+            w0 = warnings[0]
+            if len(w0) > 64:
+                w0 = w0[:61] + "…"
+            self.status_lbl.setText(f"Layout ready ({len(warnings)} warning{'s' if len(warnings) > 1 else ''}): {w0}")
+            self.status_lbl.setStyleSheet("color: #7a4b0b; font-weight: 600; font-size: 12px;")
+            self.status_lbl.setToolTip("\n".join(warnings))
         else:
             self.status_lbl.setText("Combined publication layout ready (SVG / PDF / TIFF 300 dpi)")
             self.status_lbl.setStyleSheet("color: #1f7a68; font-weight: 500; font-size: 12px;")
-        self.fig.tight_layout(pad=1.6)
+            self.status_lbl.setToolTip("No blocking issues or warnings.")
         self.canvas.draw_idle()
 
-    def export_layout(self, fmt: str) -> None:
-        blocked = self._check_blocked()
-        if blocked:
-            QMessageBox.warning(self, "Layout export blocked", blocked)
-            return
-        path, _ = QFileDialog.getSaveFileName(self, f"Export Layout {fmt.upper()}", f"Figure_Layout.{fmt}", f"{fmt.upper()} (*.{fmt})")
-        if not path:
-            return
-        dpi = 300 if fmt == "tiff" else None
-        self.fig.savefig(Path(path), format=fmt, dpi=dpi, bbox_inches="tight", facecolor="#ffffff")
+    def export_layout(self, fmt: str, output_path: str | Path | None = None) -> bool:
+        blocking = self._check_blocked()
+        if blocking:
+            if output_path is None:
+                QMessageBox.warning(self, "Layout export blocked", "\n".join(blocking))
+            return False
+
+        if output_path is None:
+            path, _ = QFileDialog.getSaveFileName(self, f"Export Layout {fmt.upper()}", f"Figure_Layout.{fmt}", f"{fmt.upper()} (*.{fmt})")
+            if not path:
+                return False
+            target = Path(path)
+        else:
+            target = Path(output_path)
+
+        w_mm, h_mm = self._layout_size_mm()
+        out_fig = Figure(figsize=(w_mm / 25.4, h_mm / 25.4), dpi=300, facecolor="#ffffff", layout="constrained")
+        _panels, out_reports = self._render_into_figure(out_fig)
+        out_blocking = [f"Panel {lbl}: {bi}" for lbl, rep in out_reports for bi in rep.blocking_issues]
+        if out_blocking:
+            if output_path is None:
+                QMessageBox.warning(self, "Layout export blocked", "\n".join(out_blocking))
+            return False
+
+        fmt_l = fmt.strip().lower()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        dpi = 600 if fmt_l == "png" else 300
+        with mpl.rc_context(JOURNAL_RC):
+            out_fig.savefig(
+                target,
+                format=fmt_l,
+                dpi=dpi if fmt_l in ("tiff", "png") else None,
+                facecolor="#ffffff",
+            )
+        return True

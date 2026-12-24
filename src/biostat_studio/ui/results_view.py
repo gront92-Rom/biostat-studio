@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -40,6 +41,7 @@ def _fmt(val: Any) -> str:
 class ResultsView(QWidget):
     rerunRequested = Signal(str)  # analysis_id
     exportBundleRequested = Signal(str)  # analysis_id
+    plotRequested = Signal(str)  # analysis_id
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -54,11 +56,14 @@ class ResultsView(QWidget):
         self.banner_lbl = QLabel("Select an analysis to view verified results.")
         self.banner_lbl.setWordWrap(True)
         self.banner_lbl.setStyleSheet("font-weight: 600;")
+        self.btn_plot = QPushButton("Plot in Graph →")
+        self.btn_plot.clicked.connect(self._on_plot)
         self.btn_rerun = QPushButton("Re-run now")
         self.btn_rerun.clicked.connect(self._on_rerun)
         self.btn_export = QPushButton("Export bundle…")
         self.btn_export.clicked.connect(self._on_export)
         blay.addWidget(self.banner_lbl, 1)
+        blay.addWidget(self.btn_plot)
         blay.addWidget(self.btn_rerun)
         blay.addWidget(self.btn_export)
         root.addWidget(self.banner)
@@ -73,7 +78,7 @@ class ResultsView(QWidget):
         self.summary_lay = QVBoxLayout(self.summary_host)
         self.summary_lay.setAlignment(Qt.AlignTop)
         scroll.setWidget(self.summary_host)
-        self.tabs.addTab(scroll, "Summary & Tables")
+        self.tabs.addTab(scroll, "Summary && Tables")
 
         # Tab 2: Provenance & Methods
         prov_w = QWidget()
@@ -105,7 +110,7 @@ class ResultsView(QWidget):
         copy_row.addStretch(1)
         play.addLayout(copy_row)
         play.addStretch(1)
-        self.tabs.addTab(prov_w, "Provenance & Methods")
+        self.tabs.addTab(prov_w, "Provenance && Methods")
 
         # Tab 3: Reproducible Script
         scr_w = QWidget()
@@ -131,6 +136,7 @@ class ResultsView(QWidget):
     def _set_idle(self) -> None:
         self.banner.setStyleSheet("background: #eef2f6; border: 1px solid #d8dee6; border-radius: 6px;")
         self.banner_lbl.setText("No analysis selected.")
+        self.btn_plot.setEnabled(False)
         self.btn_rerun.setEnabled(False)
         self.btn_export.setEnabled(False)
 
@@ -147,6 +153,7 @@ class ResultsView(QWidget):
             self._set_idle()
             return
 
+        self.btn_plot.setEnabled(True)
         self.btn_rerun.setEnabled(True)
 
         if result.status != "ok":
@@ -194,16 +201,25 @@ class ResultsView(QWidget):
             tw.setEditTriggers(QTableWidget.NoEditTriggers)
             tw.setAlternatingRowColors(True)
             tw.verticalHeader().setVisible(False)
-            tw.verticalHeader().setDefaultSectionSize(26)
-            tw.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            row_h = 28
+            tw.verticalHeader().setDefaultSectionSize(row_h)
+            use_scroll = len(rows) > 12
+            tw.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded if use_scroll else Qt.ScrollBarAlwaysOff)
             tw.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
             tw.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
             tw.horizontalHeader().setStretchLastSection(False)
+            fg_brush = QBrush(QColor("#16202a"))
             for r_i, rec in enumerate(rows):
                 for c_i, ck in enumerate(cols):
-                    tw.setItem(r_i, c_i, QTableWidgetItem(_fmt(rec.get(ck))))
+                    raw_v = rec.get(ck)
+                    it = QTableWidgetItem(_fmt(raw_v))
+                    it.setForeground(fg_brush)
+                    if isinstance(raw_v, (int, float)):
+                        it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    tw.setItem(r_i, c_i, it)
             tw.resizeColumnsToContents()
-            height = 30 + len(rows) * 26 + 4
+            hdr_h = max(32, tw.horizontalHeader().sizeHint().height())
+            height = min(380, hdr_h + len(rows) * row_h + 8) if use_scroll else (hdr_h + len(rows) * row_h + 8)
             tw.setFixedHeight(height)
             self.summary_lay.addWidget(tw)
 
@@ -218,16 +234,25 @@ class ResultsView(QWidget):
             tw.setEditTriggers(QTableWidget.NoEditTriggers)
             tw.setAlternatingRowColors(True)
             tw.verticalHeader().setVisible(False)
-            tw.verticalHeader().setDefaultSectionSize(26)
-            tw.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            row_h = 28
+            tw.verticalHeader().setDefaultSectionSize(row_h)
+            use_scroll = len(result.assumptions) > 12
+            tw.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded if use_scroll else Qt.ScrollBarAlwaysOff)
             tw.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
             tw.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
             tw.horizontalHeader().setStretchLastSection(False)
+            fg_brush = QBrush(QColor("#16202a"))
             for r_i, rec in enumerate(result.assumptions):
                 for c_i, ck in enumerate(cols):
-                    tw.setItem(r_i, c_i, QTableWidgetItem(_fmt(rec.get(ck))))
+                    raw_v = rec.get(ck)
+                    it = QTableWidgetItem(_fmt(raw_v))
+                    it.setForeground(fg_brush)
+                    if isinstance(raw_v, (int, float)):
+                        it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    tw.setItem(r_i, c_i, it)
             tw.resizeColumnsToContents()
-            tw.setFixedHeight(30 + len(result.assumptions) * 26 + 4)
+            hdr_h = max(32, tw.horizontalHeader().sizeHint().height())
+            tw.setFixedHeight(min(380, hdr_h + len(result.assumptions) * row_h + 8) if use_scroll else (hdr_h + len(result.assumptions) * row_h + 8))
             self.summary_lay.addWidget(tw)
 
         self.summary_lay.addStretch(1)
@@ -239,6 +264,10 @@ class ResultsView(QWidget):
     def _on_rerun(self) -> None:
         if self._current:
             self.rerunRequested.emit(self._current.analysis_id)
+
+    def _on_plot(self) -> None:
+        if self._current:
+            self.plotRequested.emit(self._current.analysis_id)
 
     def _on_export(self) -> None:
         if self._current:

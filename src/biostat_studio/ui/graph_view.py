@@ -1,4 +1,4 @@
-"""Publication GraphView with customizable axes, legend, colors, symbols, error bars, and curve fit overlay."""
+"""Publication GraphView with honest export validation, presets, proofing preview, and curve fit overlay."""
 
 from __future__ import annotations
 
@@ -7,331 +7,78 @@ from typing import Any
 
 import matplotlib
 matplotlib.use("QtAgg")
-import numpy as np
-import pandas as pd
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QColorDialog,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QVBoxLayout,
     QWidget,
 )
-from scipy import stats
 
-from biostat_studio.core.models import AnalysisResult, ColumnMeta, ColumnRole
+from biostat_studio.core.models import AnalysisResult, ColumnMeta
+from biostat_studio.ui.comparison_tool import (
+    AddComparisonDialog,
+    ComparisonBracketsDialog,
+    _uid_bracket,
+)
+from biostat_studio.ui.plot_engine import (
+    BRACKET_FORMAT_ITEMS,
+    BRACKET_STYLE_ITEMS,
+    DEFAULT_PALETTE,
+    MM,
+    PLOT_PRESETS,
+    PLOT_TYPE_ITEMS,
+    PRESET_ITEMS,
+    PROOFING_ITEMS,
+    PlotReport,
+    build_figure_caption,
+    export_plot_figure,
+    extract_stat_brackets,
+    extract_stat_brackets_from_results,
+    extract_verified_fit,
+    infer_default_plot_type,
+    render_plot_to_axes,
+)
 
-DEFAULT_PALETTE = ["#2d6491", "#1f7a68", "#c28538", "#b44c3c", "#6f5b9e", "#3b8299"]
-
-
-def extract_verified_fit(result: AnalysisResult | None) -> dict[str, Any] | None:
-    """Extract fitted curve parameters ONLY from a current, non-stale, ok AnalysisResult."""
-    if result is None or result.status != "ok" or result.is_stale:
-        return None
-    if result.method_id not in ("nonlinear_regression", "dose_response"):
-        return None
-    for tbl in result.summary_tables:
-        t_low = str(tbl.get("title", "")).lower()
-        if "parameter" in t_low or "drc" in t_low or "lm (linear)" in t_low or "nls (" in t_low:
-            params: dict[str, float] = {}
-            for r in tbl.get("rows", []):
-                raw_val = r.get("estimate") if r.get("estimate") is not None else r.get("Estimate")
-                if raw_val is None:
-                    continue
-                try:
-                    params[str(r.get("param", ""))] = float(raw_val)
-                except (TypeError, ValueError):
-                    continue
-            if params:
-                # Normalize R drc (b/c/d/e:(Intercept)) and nls lowercase keys
-                norm: dict[str, float] = dict(params)
-                if "y0" in norm and "Y0" not in norm:
-                    norm["Y0"] = norm["y0"]
-                if "plateau" in norm and "Plateau" not in norm:
-                    norm["Plateau"] = norm["plateau"]
-                if "k" in norm and "K" not in norm:
-                    norm["K"] = norm["k"]
-                if all(k in norm for k in ("b:(Intercept)", "c:(Intercept)", "d:(Intercept)", "e:(Intercept)")):
-                    norm["hill_slope"] = -norm["b:(Intercept)"]
-                    norm["bottom"] = norm["c:(Intercept)"]
-                    norm["top"] = norm["d:(Intercept)"]
-                    e_val = norm["e:(Intercept)"]
-                    if e_val > 0:
-                        norm["log10_EC50"] = float(np.log10(e_val))
-                return {
-                    "run_id": result.run_id,
-                    "method_id": result.method_id,
-                    "model": str(result.metrics.get("model", "")),
-                    "params": norm,
-                    "r_squared": result.metrics.get("r_squared"),
-                }
-    return None
-
-
-def extract_stat_brackets(result: AnalysisResult | None) -> list[dict[str, Any]]:
-    """Extract pairwise p-values strictly from a current, non-stale, ok AnalysisResult.
-
-    GraphView NEVER computes p-values on its own.
-    """
-    if result is None or result.status != "ok" or result.is_stale:
-        return []
-    brackets: list[dict[str, Any]] = []
-    if result.method_id in ("ttest_independent", "ttest_paired", "mann_whitney", "wilcoxon_signed_rank"):
-        comp = str(result.metrics.get("comparison", ""))
-        pval = result.metrics.get("p_value")
-        sep = " - " if " - " in comp else (" vs " if " vs " in comp else None)
-        if sep and pval is not None:
-            g1, g2 = [s.strip() for s in comp.split(sep, 1)]
-            brackets.append({"g1": g1, "g2": g2, "p": float(pval), "run_id": result.run_id})
-    elif result.method_id == "one_way_anova":
-        for tbl in result.summary_tables:
-            if "post-hoc" in str(tbl.get("title", "")).lower():
-                for r in tbl.get("rows", []):
-                    if "group1" in r and "group2" in r and "p-adj" in r:
-                        brackets.append({"g1": str(r["group1"]), "g2": str(r["group2"]), "p": float(r["p-adj"]), "run_id": result.run_id})
-                    elif "comparison" in r and "p_adj" in r and " vs " in str(r["comparison"]):
-                        g1, g2 = [s.strip() for s in str(r["comparison"]).split(" vs ", 1)]
-                        brackets.append({"g1": g1, "g2": g2, "p": float(r["p_adj"]), "run_id": result.run_id})
-    return brackets
-
-
-def _p_label(p: float) -> str:
-    if p < 0.0001:
-        return "**** (p<0.0001)"
-    if p < 0.001:
-        return f"*** (p={p:.1e})"
-    if p < 0.01:
-        return f"** (p={p:.3f})"
-    if p < 0.05:
-        return f"* (p={p:.3f})"
-    return f"ns (p={p:.3f})"
-
-
-def render_plot_to_axes(
-    ax: Any,
-    title: str,
-    cols: list[ColumnMeta],
-    rows: list[list[Any]],
-    ptype: str = "grouped_scatter",
-    style: dict[str, Any] | None = None,
-    verified_fit: dict[str, Any] | None = None,
-    stat_brackets: list[dict[str, Any]] | None = None,
-) -> None:
-    """Reusable renderer used by both GraphView and A–D Figure Layout.
-
-    Architectural rule:
-    - Never performs silent curve fitting (uses `verified_fit` only).
-    - Never computes p-values (uses `stat_brackets` only).
-    """
-    st = style or {}
-    palette = list(st.get("palette") or DEFAULT_PALETTE)
-    error_mode = str(st.get("error_bars", "sd"))
-    marker = str(st.get("marker", "o"))
-    point_size = float(st.get("point_size", 42))
-    alpha = float(st.get("alpha", 0.78))
-    show_legend = bool(st.get("show_legend", False))
-    log_x = bool(st.get("log_x", False))
-    log_y = bool(st.get("log_y", False))
-    fit_mode = str(st.get("fit_mode", "none"))
-    xlabel_ov = str(st.get("xlabel", "")).strip()
-    ylabel_ov = str(st.get("ylabel", "")).strip()
-    ymin_ov = st.get("ymin")
-    ymax_ov = st.get("ymax")
-
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    if not cols or not rows:
-        ax.text(0.5, 0.5, "No data to plot", ha="center", va="center", color="#64748b")
-        return
-
-    df = pd.DataFrame(rows, columns=[c.name for c in cols])
-    val_cols = [c.name for c in cols if c.role == ColumnRole.VALUE]
-    grp_cols = [c.name for c in cols if c.role in (ColumnRole.GROUP, ColumnRole.FACTOR)]
-    subj_cols = [c.name for c in cols if c.role == ColumnRole.SUBJECT]
-    x_cols = [c.name for c in cols if c.role == ColumnRole.TIME_OR_DOSE]
-
-    ycol = val_cols[0] if val_cols else cols[-1].name
-    gcol = grp_cols[0] if grp_cols else None
-    scol = subj_cols[0] if subj_cols else None
-    rng = np.random.default_rng(42)
-
-    def calc_err(arr: np.ndarray) -> float:
-        if len(arr) < 2 or error_mode == "none":
-            return 0.0
-        sd = float(np.std(arr, ddof=1))
-        if error_mode == "sd":
-            return sd
-        sem = sd / np.sqrt(len(arr))
-        if error_mode == "sem":
-            return float(sem)
-        # 95% CI
-        t_crit = float(stats.t.ppf(0.975, df=len(arr) - 1))
-        return float(t_crit * sem)
-
-    if ptype == "xy" and x_cols:
-        xcol = x_cols[0]
-        x = pd.to_numeric(df[xcol], errors="coerce")
-        y = pd.to_numeric(df[ycol], errors="coerce")
-        mask = x.notna() & y.notna()
-        xv = x[mask].to_numpy(dtype=float)
-        yv = y[mask].to_numpy(dtype=float)
-        ax.scatter(xv, yv, color=palette[0], marker=marker, s=point_size, alpha=alpha,
-                   edgecolor="white", linewidth=0.6, label="Data")
-        if log_x and len(xv) and (xv > 0).all():
-            ax.set_xscale("log")
-        if fit_mode != "none":
-            if verified_fit is not None:
-                p = verified_fit["params"]
-                xg = np.linspace(xv.min(), xv.max(), 200)
-                if "slope" in p and "intercept" in p:
-                    ax.plot(xg, p["intercept"] + p["slope"] * xg, color=palette[1], lw=2.0,
-                            label=f"Verified linear ({verified_fit['run_id']})")
-                elif "Y0" in p and "Plateau" in p and "K" in p:
-                    ax.plot(xg, p["Plateau"] + (p["Y0"] - p["Plateau"]) * np.exp(-p["K"] * xg), color=palette[1], lw=2.0,
-                            label=f"Verified exp ({verified_fit['run_id']})")
-                elif "bottom" in p and "top" in p and "log10_EC50" in p and "hill_slope" in p and (xv > 0).all():
-                    lx_g = np.linspace(np.log10(xv.min()), np.log10(xv.max()), 200)
-                    ax.plot(np.power(10.0, lx_g), p["bottom"] + (p["top"] - p["bottom"]) / (1.0 + 10.0 ** ((p["log10_EC50"] - lx_g) * p["hill_slope"])),
-                            color=palette[1], lw=2.0, label=f"Verified 4PL ({verified_fit['run_id']})")
-                else:
-                    ax.text(0.02, 0.96, f"Verified fit ({verified_fit['run_id']}) has unsupported curve shape",
-                            transform=ax.transAxes, fontsize=7.8, color="#8f2f21", va="top")
-            else:
-                ax.text(0.02, 0.96, "No verified fit run — run Dose–response / Nonlinear regression first",
-                        transform=ax.transAxes, fontsize=7.8, color="#8f2f21", va="top")
-        ax.set_xlabel(xlabel_ov or xcol)
-        ax.set_ylabel(ylabel_ov or ycol)
-        ax.set_title(title, fontsize=11)
-    elif gcol is not None:
-        df["_y"] = pd.to_numeric(df[ycol], errors="coerce")
-        work = df.dropna(subset=["_y", gcol]).copy()
-        groups = list(dict.fromkeys(work[gcol].astype(str).tolist()))
-        x_pos = np.arange(len(groups))
-
-        if ptype == "superplot" and scol:
-            units = list(dict.fromkeys(work[scol].astype(str).tolist()))
-            u_colors = {u: palette[i % len(palette)] for i, u in enumerate(units)}
-            for gi, g in enumerate(groups):
-                sub = work[work[gcol].astype(str) == g]
-                for u in units:
-                    usub = sub[sub[scol].astype(str) == u]["_y"].to_numpy(dtype=float)
-                    if len(usub) == 0:
-                        continue
-                    jx = gi + rng.uniform(-0.18, 0.18, size=len(usub))
-                    ax.scatter(jx, usub, color=u_colors[u], marker=marker, alpha=min(alpha, 0.45), s=point_size * 0.72, edgecolor="none")
-                    ax.scatter([gi], [np.mean(usub)], color=u_colors[u], s=point_size * 2.2,
-                               marker="D", edgecolor="#16202a", linewidth=0.8, zorder=4,
-                               label=u if gi == 0 else None)
-                umeans = sub.groupby(scol)["_y"].mean().to_numpy(dtype=float)
-                if len(umeans) > 0:
-                    m = float(np.mean(umeans))
-                    err = calc_err(umeans)
-                    ax.plot([gi - 0.22, gi + 0.22], [m, m], color="#16202a", lw=2.2, zorder=5)
-                    if err > 0:
-                        ax.errorbar([gi], [m], yerr=[err], color="#16202a", capsize=5, lw=1.4, zorder=5)
-            err_lbl = {"sd": "SD", "sem": "SEM", "ci95": "95% CI", "none": "mean"}[error_mode]
-            n_units_total = int(work[scol].nunique())
-            n_cells_total = len(work)
-            if st.get("compact"):
-                ax.set_title(title, fontsize=9.5, pad=6)
-            else:
-                ax.set_title(f"{title}  (SuperPlot: N={n_units_total} {scol}s, {n_cells_total} obs, {err_lbl})", fontsize=10.2)
-        elif ptype == "paired" and scol and len(groups) == 2:
-            piv = work.pivot_table(index=scol, columns=gcol, values="_y", aggfunc="first")
-            if len(piv.columns) == 2:
-                for _, row in piv.iterrows():
-                    vals = row.to_numpy(dtype=float)
-                    if not np.any(np.isnan(vals)):
-                        ax.plot([0, 1], vals, color="#94a3b8", lw=1.2, alpha=0.8, zorder=1)
-            for gi, g in enumerate(groups):
-                ys = work[work[gcol].astype(str) == g]["_y"].to_numpy(dtype=float)
-                ax.scatter(np.full_like(ys, gi, dtype=float), ys, color=palette[gi % len(palette)],
-                           marker=marker, s=point_size * 1.15, alpha=alpha, zorder=3, edgecolor="white", lw=0.7, label=g)
-            ax.set_title(title, fontsize=11)
-        elif ptype == "distribution":
-            data_list = [work[work[gcol].astype(str) == g]["_y"].to_numpy(dtype=float) for g in groups]
-            bp = ax.boxplot(data_list, positions=x_pos, widths=0.5, patch_artist=True, showfliers=False)
-            for gi, patch in enumerate(bp["boxes"]):
-                patch.set_facecolor(palette[gi % len(palette)])
-                patch.set_alpha(0.28)
-                patch.set_edgecolor(palette[gi % len(palette)])
-            for gi, ys in enumerate(data_list):
-                jx = gi + rng.uniform(-0.14, 0.14, size=len(ys))
-                ax.scatter(jx, ys, color=palette[gi % len(palette)], marker=marker, s=point_size * 0.8,
-                           alpha=alpha, edgecolor="white", lw=0.5, label=groups[gi])
-            ax.set_title(title, fontsize=11)
-        else:
-            for gi, g in enumerate(groups):
-                ys = work[work[gcol].astype(str) == g]["_y"].to_numpy(dtype=float)
-                if len(ys) == 0:
-                    continue
-                jx = gi + rng.uniform(-0.14, 0.14, size=len(ys))
-                ax.scatter(jx, ys, color=palette[gi % len(palette)], marker=marker, s=point_size, alpha=alpha,
-                           edgecolor="white", lw=0.6, label=g)
-                m = float(np.mean(ys))
-                err = calc_err(ys)
-                ax.plot([gi - 0.24, gi + 0.24], [m, m], color="#16202a", lw=2.2)
-                if err > 0:
-                    ax.errorbar([gi], [m], yerr=[err], color="#16202a", capsize=5, lw=1.4)
-            ax.set_title(title, fontsize=11)
-
-        ax.set_xticks(x_pos)
-        ax.set_xticklabels(groups)
-        ax.set_xlabel(xlabel_ov)
-        ax.set_ylabel(ylabel_ov or ycol)
-        # Draw statistical significance brackets strictly from verified AnalysisResult
-        if st.get("show_brackets") and stat_brackets:
-            g_to_x = {g: i for i, g in enumerate(groups)}
-            y_lo, y_hi = ax.get_ylim()
-            span = max(y_hi - y_lo, 1e-6)
-            level = 0
-            for br in stat_brackets:
-                if br["g1"] in g_to_x and br["g2"] in g_to_x:
-                    x1, x2 = g_to_x[br["g1"]], g_to_x[br["g2"]]
-                    if x1 > x2:
-                        x1, x2 = x2, x1
-                    by = y_hi + span * (0.06 + level * 0.14)
-                    bh = span * 0.03
-                    ax.plot([x1, x1, x2, x2], [by, by + bh, by + bh, by], color="#16202a", lw=1.1)
-                    ax.text((x1 + x2) / 2.0, by + bh * 1.15, _p_label(br["p"]),
-                            ha="center", va="bottom", fontsize=7.8, color="#16202a")
-                    level += 1
-            if level > 0:
-                ax.set_ylim(y_lo, y_hi + span * (0.14 + level * 0.14))
-    else:
-        ys = pd.to_numeric(df[ycol], errors="coerce").dropna().to_numpy(dtype=float)
-        ax.hist(ys, bins=min(20, max(5, len(ys) // 2)), color=palette[0], alpha=alpha, edgecolor="white")
-        ax.set_xlabel(xlabel_ov or ycol)
-        ax.set_ylabel(ylabel_ov or "Count")
-        ax.set_title(title, fontsize=11)
-
-    if log_y:
-        ax.set_yscale("log")
-    if ymin_ov is not None or ymax_ov is not None:
-        cur_lo, cur_hi = ax.get_ylim()
-        ax.set_ylim(ymin_ov if ymin_ov is not None else cur_lo, ymax_ov if ymax_ov is not None else cur_hi)
-    if show_legend:
-        handles, labels = ax.get_legend_handles_labels()
-        if handles:
-            ax.legend(frameon=False, fontsize=8.5)
-    ax.grid(axis="y", color="#e5e9ef", linestyle="--", linewidth=0.7)
-    ax.set_axisbelow(True)
+__all__ = [
+    "DEFAULT_PALETTE",
+    "MM",
+    "PLOT_PRESETS",
+    "PLOT_TYPE_ITEMS",
+    "PlotReport",
+    "GraphView",
+    "build_figure_caption",
+    "export_plot_figure",
+    "extract_stat_brackets",
+    "extract_stat_brackets_from_results",
+    "extract_verified_fit",
+    "infer_default_plot_type",
+    "render_plot_to_axes",
+]
 
 
 class GraphView(QWidget):
+    graphChanged = Signal(str, dict)  # plot_type, style_dict
+    analyzeRequested = Signal()
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._cols: list[ColumnMeta] = []
@@ -342,47 +89,117 @@ class GraphView(QWidget):
         self._palette = list(DEFAULT_PALETTE)
         self._verified_fit: dict[str, Any] | None = None
         self._stat_brackets: list[dict[str, Any]] = []
+        self._stat_annotations: list[dict[str, Any]] = []
+        self._plotted_groups: list[str] = []
+        self._draw_bracket_mode = False
+        self._draw_first_group: str | None = None
+        self._last_report: PlotReport | None = None
+        self._suppress_emit = False
 
         root = QVBoxLayout(self)
         bar = QHBoxLayout()
         bar.addWidget(QLabel("Plot:"))
         self.plot_type = QComboBox()
-        self.plot_type.addItem("Grouped scatter", "grouped_scatter")
-        self.plot_type.addItem("SuperPlot (Animal/Donor nested)", "superplot")
-        self.plot_type.addItem("Paired plot (connecting lines)", "paired")
-        self.plot_type.addItem("Distribution (Box + points)", "distribution")
-        self.plot_type.addItem("XY / Dose–response", "xy")
-        self.plot_type.currentIndexChanged.connect(self.render)
+        self.plot_type.setMinimumWidth(220)
+        for label, key in PLOT_TYPE_ITEMS:
+            self.plot_type.addItem(label, key)
+        self.plot_type.currentIndexChanged.connect(self._on_user_change)
         bar.addWidget(self.plot_type)
 
         self.stale_lbl = QLabel("")
+        self.stale_lbl.setWordWrap(False)
         bar.addWidget(self.stale_lbl, 1)
+
+        self.btn_draw_bracket_top = QPushButton("Draw bracket")
+        self.btn_draw_bracket_top.setCheckable(True)
+        self.btn_draw_bracket_top.setToolTip("Click Group 1 then Group 2 directly on the plot to add a comparison bracket (Esc cancels)")
+        self.btn_draw_bracket_top.toggled.connect(self.set_draw_bracket_mode)
 
         self.btn_svg = QPushButton("Export SVG")
         self.btn_pdf = QPushButton("Export PDF")
+        self.btn_png = QPushButton("Export PNG (600 dpi)")
         self.btn_tiff = QPushButton("Export TIFF (300 dpi)")
         self.btn_svg.clicked.connect(lambda: self.export_figure("svg"))
         self.btn_pdf.clicked.connect(lambda: self.export_figure("pdf"))
+        self.btn_png.clicked.connect(lambda: self.export_figure("png"))
         self.btn_tiff.clicked.connect(lambda: self.export_figure("tiff"))
+        bar.addWidget(self.btn_draw_bracket_top)
         bar.addWidget(self.btn_svg)
         bar.addWidget(self.btn_pdf)
+        bar.addWidget(self.btn_png)
         bar.addWidget(self.btn_tiff)
         root.addLayout(bar)
 
         split = QSplitter(Qt.Horizontal)
-        self.fig = Figure(figsize=(6.8, 4.4), dpi=110, facecolor="#ffffff")
+        init_preset = PLOT_PRESETS["journal_90mm"]
+        left_pane = QWidget()
+        left_lay = QVBoxLayout(left_pane)
+        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.setSpacing(4)
+        self.fig = Figure(
+            figsize=(init_preset.width_mm * MM, init_preset.height_mm * MM),
+            dpi=init_preset.screen_dpi,
+            facecolor="#ffffff",
+            layout="constrained",
+        )
         self.canvas = FigureCanvasQTAgg(self.fig)
-        split.addWidget(self.canvas)
+        self.canvas.mpl_connect("button_press_event", self._on_canvas_click)
+        left_lay.addWidget(self.canvas, 1)
 
-        # Clean publication customization sidebar
+        cap_row = QHBoxLayout()
+        cap_row.setContentsMargins(0, 0, 0, 0)
+        cap_row.setSpacing(6)
+        self.caption_box = QPlainTextEdit()
+        self.caption_box.setReadOnly(True)
+        self.caption_box.setMaximumHeight(64)
+        self.caption_box.setPlaceholderText("Auto-generated publication figure caption")
+        self.btn_copy_caption = QPushButton("Copy caption")
+        self.btn_copy_caption.setFixedHeight(28)
+        self.btn_copy_caption.clicked.connect(lambda: QApplication.clipboard().setText(self.caption_box.toPlainText()))
+        cap_row.addWidget(self.caption_box, 1)
+        cap_row.addWidget(self.btn_copy_caption, 0, Qt.AlignTop)
+        left_lay.addLayout(cap_row)
+        split.addWidget(left_pane)
+
+        # Scrollable publication customization sidebar
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setMinimumWidth(295)
+        scroll.setMaximumWidth(345)
+
         ctrl_box = QGroupBox("Customize graph")
-        ctrl_box.setMinimumWidth(240)
-        ctrl_box.setMaximumWidth(285)
         cf = QFormLayout(ctrl_box)
+        cf.setContentsMargins(8, 12, 8, 8)
+        cf.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+
+        self.preset_combo = QComboBox()
+        for label, key in PRESET_ITEMS:
+            self.preset_combo.addItem(label, key)
+
+        self.proof_combo = QComboBox()
+        for label, key in PROOFING_ITEMS:
+            self.proof_combo.addItem(label, key)
+        self.proof_combo.setToolTip("Preview-only simulation; exports always keep true publication colors.")
+
+        self.x_col_combo = QComboBox()
+        self.y_col_combo = QComboBox()
+        self.group_col_combo = QComboBox()
+        self.unit_col_combo = QComboBox()
+        for cb in (self.x_col_combo, self.y_col_combo, self.group_col_combo, self.unit_col_combo):
+            cb.setMinimumContentsLength(8)
+            cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            cb.addItem("(auto)", "")
+
         self.title_edit = QLineEdit()
         self.title_edit.setPlaceholderText("Auto from table")
         self.xlabel_edit = QLineEdit()
         self.ylabel_edit = QLineEdit()
+        self.xunit_edit = QLineEdit()
+        self.xunit_edit.setPlaceholderText("e.g. s, nM, min")
+        self.yunit_edit = QLineEdit()
+        self.yunit_edit.setPlaceholderText("e.g. %, ΔR/R₀, mV")
         self.ymin_edit = QLineEdit()
         self.ymin_edit.setPlaceholderText("auto")
         self.ymax_edit = QLineEdit()
@@ -392,13 +209,14 @@ class GraphView(QWidget):
         self.err_combo.addItem("SEM", "sem")
         self.err_combo.addItem("95% CI", "ci95")
         self.err_combo.addItem("None", "none")
+        self.err_combo.setCurrentIndex(1)  # default SEM for journal SuperPlots
         self.marker_combo = QComboBox()
         self.marker_combo.addItem("Circle (o)", "o")
         self.marker_combo.addItem("Square (s)", "s")
         self.marker_combo.addItem("Triangle (^)", "^")
         self.size_spin = QDoubleSpinBox()
         self.size_spin.setRange(12, 160)
-        self.size_spin.setValue(42)
+        self.size_spin.setValue(38)
         self.fit_combo = QComboBox()
         self.fit_combo.addItem("No curve fit", "none")
         self.fit_combo.addItem("Linear OLS", "linear")
@@ -406,22 +224,79 @@ class GraphView(QWidget):
         self.fit_combo.addItem("4PL / logEC50", "ll4")
         self.logx_chk = QCheckBox("Log X axis")
         self.logy_chk = QCheckBox("Log Y axis")
+        self.grid_chk = QCheckBox("Subtle Y grid")
+        self.grid_chk.setChecked(init_preset.default_grid)
         self.legend_chk = QCheckBox("Show legend")
-        self.brackets_chk = QCheckBox("Sig. brackets (verified run)")
+        self.show_title_chk = QCheckBox("Show figure title")
+        self.show_title_chk.setChecked(False)
+        self.connect_units_chk = QCheckBox("Connect unit means (SuperPlot)")
+        self.connect_units_chk.setChecked(True)
+        self.brackets_chk = QCheckBox("Show stat brackets")
+        self.bracket_fmt_combo = QComboBox()
+        for label, key in BRACKET_FORMAT_ITEMS:
+            self.bracket_fmt_combo.addItem(label, key)
+        self.bracket_hide_ns_chk = QCheckBox("Hide ns (p ≥ 0.05)")
+        self.bracket_style_combo = QComboBox()
+        for label, key in BRACKET_STYLE_ITEMS:
+            self.bracket_style_combo.addItem(label, key)
+        self.bracket_spacing_spin = QDoubleSpinBox()
+        self.bracket_spacing_spin.setRange(0.6, 2.0)
+        self.bracket_spacing_spin.setSingleStep(0.1)
+        self.bracket_spacing_spin.setValue(1.0)
+        self.btn_draw_bracket = QPushButton("Draw bracket")
+        self.btn_draw_bracket.setCheckable(True)
+        self.btn_draw_bracket.setToolTip("Click two groups on the plot to draw a comparison bracket (Esc cancels)")
+        self.btn_draw_bracket.toggled.connect(self.set_draw_bracket_mode)
+        self.btn_edit_brackets = QPushButton("Comparisons…")
+        self.btn_edit_brackets.clicked.connect(self.open_comparisons_dialog)
+        self.btn_run_stat = QPushButton("Run test…")
+        self.btn_run_stat.clicked.connect(self.analyzeRequested.emit)
+        self.brackets_summary_lbl = QLabel("No brackets")
+        self.brackets_summary_lbl.setWordWrap(True)
+        self.brackets_summary_lbl.setStyleSheet("color: #475569; font-size: 11px;")
         btn_color = QPushButton("Pick primary color…")
         btn_color.clicked.connect(self._pick_color)
 
-        for w in (self.title_edit, self.xlabel_edit, self.ylabel_edit, self.ymin_edit, self.ymax_edit):
-            w.editingFinished.connect(self.render)
-        for c in (self.err_combo, self.marker_combo, self.fit_combo):
-            c.currentIndexChanged.connect(self.render)
-        self.size_spin.valueChanged.connect(self.render)
-        for ck in (self.logx_chk, self.logy_chk, self.legend_chk, self.brackets_chk):
-            ck.stateChanged.connect(self.render)
+        for w in (
+            self.title_edit,
+            self.xlabel_edit,
+            self.ylabel_edit,
+            self.xunit_edit,
+            self.yunit_edit,
+            self.ymin_edit,
+            self.ymax_edit,
+        ):
+            w.editingFinished.connect(self._on_user_change)
+        for c in (
+            self.preset_combo,
+            self.x_col_combo,
+            self.y_col_combo,
+            self.group_col_combo,
+            self.unit_col_combo,
+            self.err_combo,
+            self.marker_combo,
+            self.fit_combo,
+            self.bracket_fmt_combo,
+            self.bracket_style_combo,
+        ):
+            c.currentIndexChanged.connect(self._on_user_change)
+        self.proof_combo.currentIndexChanged.connect(lambda *_a: self.render())
+        self.size_spin.valueChanged.connect(self._on_user_change)
+        self.bracket_spacing_spin.valueChanged.connect(self._on_user_change)
+        for ck in (self.logx_chk, self.logy_chk, self.grid_chk, self.legend_chk, self.show_title_chk, self.connect_units_chk, self.brackets_chk, self.bracket_hide_ns_chk):
+            ck.stateChanged.connect(self._on_user_change)
 
+        cf.addRow("Preset:", self.preset_combo)
+        cf.addRow("Proofing:", self.proof_combo)
+        cf.addRow("X column:", self.x_col_combo)
+        cf.addRow("Y column:", self.y_col_combo)
+        cf.addRow("Group / Series:", self.group_col_combo)
+        cf.addRow("Unit / Pairing:", self.unit_col_combo)
         cf.addRow("Title:", self.title_edit)
         cf.addRow("X label:", self.xlabel_edit)
+        cf.addRow("X units:", self.xunit_edit)
         cf.addRow("Y label:", self.ylabel_edit)
+        cf.addRow("Y units:", self.yunit_edit)
         cf.addRow("Y min:", self.ymin_edit)
         cf.addRow("Y max:", self.ymax_edit)
         cf.addRow("Error bars:", self.err_combo)
@@ -430,21 +305,82 @@ class GraphView(QWidget):
         cf.addRow("XY fit:", self.fit_combo)
         cf.addRow("", self.logx_chk)
         cf.addRow("", self.logy_chk)
+        cf.addRow("", self.grid_chk)
         cf.addRow("", self.legend_chk)
-        cf.addRow("", self.brackets_chk)
+        cf.addRow("", self.show_title_chk)
+        cf.addRow("", self.connect_units_chk)
         cf.addRow("", btn_color)
 
-        split.addWidget(ctrl_box)
-        split.setSizes([780, 250])
+        comp_box = QGroupBox("Comparison statistics")
+        cpf = QFormLayout(comp_box)
+        cpf.setContentsMargins(8, 10, 8, 8)
+        cpf.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        cpf.addRow("", self.brackets_chk)
+        cpf.addRow("Label:", self.bracket_fmt_combo)
+        cpf.addRow("Line:", self.bracket_style_combo)
+        cpf.addRow("Spacing:", self.bracket_spacing_spin)
+        cpf.addRow("", self.bracket_hide_ns_chk)
+        br_row = QHBoxLayout()
+        br_row.addWidget(self.btn_draw_bracket)
+        br_row.addWidget(self.btn_edit_brackets)
+        cpf.addRow(br_row)
+        cpf.addRow(self.btn_run_stat)
+        cpf.addRow(self.brackets_summary_lbl)
+
+        side_wrap = QWidget()
+        side_lay = QVBoxLayout(side_wrap)
+        side_lay.setContentsMargins(0, 0, 0, 0)
+        side_lay.setSpacing(6)
+        side_lay.addWidget(ctrl_box)
+        side_lay.addWidget(comp_box)
+        side_lay.addStretch(1)
+
+        scroll.setWidget(side_wrap)
+        split.addWidget(scroll)
+        split.setSizes([720, 315])
         root.addWidget(split, 1)
+
+    def _on_user_change(self, *_args: Any) -> None:
+        self.render()
+        if not self._suppress_emit:
+            self.graphChanged.emit(self.current_plot_type(), self.get_style())
+
+    def current_plot_type(self) -> str:
+        return str(self.plot_type.currentData() or "grouped_scatter")
+
+    def current_preset_key(self) -> str:
+        return str(self.preset_combo.currentData() or "standard")
+
+    def current_proofing_mode(self) -> str:
+        return str(self.proof_combo.currentData() or "none")
+
+    def _refresh_column_combos(self, cols: list[ColumnMeta], style_overrides: dict[str, Any] | None = None) -> None:
+        ov = style_overrides or {}
+        mapping = [
+            (self.x_col_combo, ov.get("x_col", "")),
+            (self.y_col_combo, ov.get("y_col", "")),
+            (self.group_col_combo, ov.get("group_col", "")),
+            (self.unit_col_combo, ov.get("unit_col", "")),
+        ]
+        for cb, desired in mapping:
+            prev = desired if style_overrides is not None else (cb.currentData() or "")
+            cb.blockSignals(True)
+            cb.clear()
+            cb.addItem("(auto)", "")
+            for c in cols:
+                cb.addItem(f"{c.name} [{c.role.value}]", c.name)
+            idx = cb.findData(prev)
+            cb.setCurrentIndex(idx if idx >= 0 else 0)
+            cb.blockSignals(False)
 
     def _pick_color(self) -> None:
         c = QColorDialog.getColor(QColor(self._palette[0]), self, "Primary group color")
         if c.isValid():
             self._palette[0] = c.name()
-            self.render()
+            self._on_user_change()
 
     def get_style(self) -> dict[str, Any]:
+        """Return persisted publication style dict (never includes preview-only proofing)."""
         def parse_lim(s: str) -> float | None:
             s = s.strip()
             if not s:
@@ -453,22 +389,99 @@ class GraphView(QWidget):
                 return float(s)
             except ValueError:
                 return None
+
         return {
+            "preset": self.current_preset_key(),
             "palette": list(self._palette),
+            "title_override": self.title_edit.text().strip(),
             "error_bars": self.err_combo.currentData(),
             "marker": self.marker_combo.currentData(),
             "point_size": float(self.size_spin.value()),
-            "alpha": 0.78,
+            "alpha": 0.88,
+            "show_grid": self.grid_chk.isChecked(),
             "show_legend": self.legend_chk.isChecked(),
+            "show_title": self.show_title_chk.isChecked(),
+            "connect_units": self.connect_units_chk.isChecked(),
             "show_brackets": self.brackets_chk.isChecked(),
+            "stat_annotations": [dict(a) for a in self._stat_annotations],
+            "bracket_format": str(self.bracket_fmt_combo.currentData() or "stars_p"),
+            "bracket_hide_ns": self.bracket_hide_ns_chk.isChecked(),
+            "bracket_line_style": str(self.bracket_style_combo.currentData() or "bracket"),
+            "bracket_spacing": float(self.bracket_spacing_spin.value()),
             "log_x": self.logx_chk.isChecked(),
             "log_y": self.logy_chk.isChecked(),
             "fit_mode": self.fit_combo.currentData(),
             "xlabel": self.xlabel_edit.text(),
             "ylabel": self.ylabel_edit.text(),
+            "x_unit": self.xunit_edit.text().strip(),
+            "y_unit": self.yunit_edit.text().strip(),
             "ymin": parse_lim(self.ymin_edit.text()),
             "ymax": parse_lim(self.ymax_edit.text()),
+            "x_col": self.x_col_combo.currentData() or "",
+            "y_col": self.y_col_combo.currentData() or "",
+            "group_col": self.group_col_combo.currentData() or "",
+            "unit_col": self.unit_col_combo.currentData() or "",
         }
+
+    def set_style(self, opts: dict[str, Any] | None, *, _render: bool = True) -> None:
+        st = opts or {}
+        prev_suppress = self._suppress_emit
+        self._suppress_emit = True
+        try:
+            pal = st.get("palette")
+            self._palette = list(pal) if pal else list(DEFAULT_PALETTE)
+            preset_key = str(st.get("preset", "journal_90mm") or "journal_90mm")
+            p_idx = self.preset_combo.findData(preset_key)
+            self.preset_combo.setCurrentIndex(p_idx if p_idx >= 0 else 0)
+            preset_obj = PLOT_PRESETS.get(preset_key, PLOT_PRESETS["journal_90mm"])
+
+            self.title_edit.setText(str(st.get("title_override", "")))
+            self.xlabel_edit.setText(str(st.get("xlabel", "")))
+            self.ylabel_edit.setText(str(st.get("ylabel", "")))
+            self.xunit_edit.setText(str(st.get("x_unit", "")))
+            self.yunit_edit.setText(str(st.get("y_unit", "")))
+            self.ymin_edit.setText("" if st.get("ymin") is None else str(st.get("ymin")))
+            self.ymax_edit.setText("" if st.get("ymax") is None else str(st.get("ymax")))
+
+            for cb, key, default in (
+                (self.err_combo, "error_bars", "sem"),
+                (self.marker_combo, "marker", "o"),
+                (self.fit_combo, "fit_mode", "none"),
+            ):
+                idx = cb.findData(st.get(key, default))
+                cb.setCurrentIndex(idx if idx >= 0 else 0)
+
+            self.size_spin.setValue(float(st.get("point_size", preset_obj.marker_size)))
+            self.logx_chk.setChecked(bool(st.get("log_x", False)))
+            self.logy_chk.setChecked(bool(st.get("log_y", False)))
+            self.grid_chk.setChecked(bool(st["show_grid"]) if "show_grid" in st else preset_obj.default_grid)
+            self.legend_chk.setChecked(bool(st.get("show_legend", False)))
+            self.show_title_chk.setChecked(bool(st.get("show_title", False)))
+            self.connect_units_chk.setChecked(bool(st.get("connect_units", True)))
+            self.brackets_chk.setChecked(bool(st.get("show_brackets", False)))
+            anns = st.get("stat_annotations")
+            self._stat_annotations = [dict(a) for a in anns] if isinstance(anns, list) else []
+            for cb, key, default in (
+                (self.bracket_fmt_combo, "bracket_format", "stars_p"),
+                (self.bracket_style_combo, "bracket_line_style", "bracket"),
+            ):
+                idx = cb.findData(st.get(key, default))
+                cb.setCurrentIndex(idx if idx >= 0 else 0)
+            self.bracket_hide_ns_chk.setChecked(bool(st.get("bracket_hide_ns", False)))
+            self.bracket_spacing_spin.setValue(float(st.get("bracket_spacing", 1.0) or 1.0))
+
+            for cb, key in (
+                (self.x_col_combo, "x_col"),
+                (self.y_col_combo, "y_col"),
+                (self.group_col_combo, "group_col"),
+                (self.unit_col_combo, "unit_col"),
+            ):
+                idx = cb.findData(st.get(key, "") or "")
+                cb.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self._suppress_emit = prev_suppress
+        if _render:
+            self.render()
 
     def set_data(
         self,
@@ -479,60 +492,352 @@ class GraphView(QWidget):
         has_error: bool = False,
         preferred_type: str | None = None,
         linked_result: AnalysisResult | None = None,
+        style_options: dict[str, Any] | None = None,
+        available_results: list[AnalysisResult] | None = None,
     ) -> None:
-        self._title = title
-        self._cols = structured_cols
-        self._rows = structured_rows
-        self._is_stale = is_stale
-        self._has_error = has_error
-        self._verified_fit = extract_verified_fit(linked_result)
-        self._stat_brackets = extract_stat_brackets(linked_result)
+        self._suppress_emit = True
+        try:
+            self._title = title
+            self._cols = structured_cols
+            self._rows = structured_rows
+            self._is_stale = is_stale
+            self._has_error = has_error
+            self._verified_fit = extract_verified_fit(linked_result)
+            res_pool: list[AnalysisResult | None] = [linked_result]
+            if available_results:
+                res_pool.extend(available_results)
+            self._stat_brackets = extract_stat_brackets_from_results(res_pool)
 
-        blocked = is_stale or has_error
-        for b in (self.btn_svg, self.btn_pdf, self.btn_tiff):
-            b.setEnabled(not blocked)
-        if has_error:
-            self.stale_lbl.setText("ERROR state — export blocked")
-            self.stale_lbl.setStyleSheet("color: #8f2f21; font-weight: 600;")
-        elif is_stale:
-            self.stale_lbl.setText("STALE — export blocked until re-run")
-            self.stale_lbl.setStyleSheet("color: #7a4b0b; font-weight: 600;")
-        else:
-            self.stale_lbl.setText("Publication export ready")
-            self.stale_lbl.setStyleSheet("color: #1f7a68; font-weight: 500;")
+            self._refresh_column_combos(structured_cols, style_overrides=style_options)
+            if style_options is not None:
+                self.set_style(style_options, _render=False)
 
-        if preferred_type:
-            idx = self.plot_type.findData(preferred_type)
-            if idx >= 0:
-                self.plot_type.blockSignals(True)
-                self.plot_type.setCurrentIndex(idx)
-                self.plot_type.blockSignals(False)
+            if preferred_type:
+                idx = self.plot_type.findData(preferred_type)
+                if idx >= 0:
+                    self.plot_type.blockSignals(True)
+                    self.plot_type.setCurrentIndex(idx)
+                    self.plot_type.blockSignals(False)
+        finally:
+            self._suppress_emit = False
         self.render()
 
+    # ── Interactive comparison bracket drawing & management ───────────────
+    def keyPressEvent(self, event: Any) -> None:
+        if event.key() == Qt.Key_Escape and self._draw_bracket_mode:
+            self.set_draw_bracket_mode(False)
+            return
+        super().keyPressEvent(event)
+
+    def set_draw_bracket_mode(self, enabled: bool) -> None:
+        self._draw_bracket_mode = bool(enabled)
+        self._draw_first_group = None
+        for btn in (self.btn_draw_bracket, self.btn_draw_bracket_top):
+            if btn.isChecked() != self._draw_bracket_mode:
+                btn.blockSignals(True)
+                btn.setChecked(self._draw_bracket_mode)
+                btn.blockSignals(False)
+        if self._draw_bracket_mode:
+            self.canvas.setCursor(Qt.CrossCursor)
+            self.brackets_summary_lbl.setText("Draw mode: click Group 1, then Group 2 (Esc cancels).")
+            self.brackets_summary_lbl.setStyleSheet("color: #0072B2; font-weight: 600; font-size: 11px;")
+        else:
+            self.canvas.setCursor(Qt.ArrowCursor)
+            self._refresh_bracket_summary()
+
+    def _refresh_bracket_summary(self) -> None:
+        if self._draw_bracket_mode:
+            return
+        meta = self._last_report.metadata if self._last_report is not None else {}
+        n_drawn = int(meta.get("n_brackets_drawn", 0) or 0)
+        n_ver = int(meta.get("n_verified_brackets", 0) or 0)
+        n_man = int(meta.get("n_manual_brackets", 0) or 0)
+        n_avail = len(self._stat_brackets)
+        if n_drawn > 0:
+            parts = []
+            if n_ver:
+                parts.append(f"{n_ver} verified")
+            if n_man:
+                parts.append(f"{n_man} manual")
+            self.brackets_summary_lbl.setText(f"{n_drawn} bracket(s): {', '.join(parts)}  ·  {n_avail} verified avail.")
+            self.brackets_summary_lbl.setStyleSheet("color: #7a4b0b; font-size: 11px;" if n_man else "color: #1f7a68; font-size: 11px;")
+        elif n_avail > 0:
+            self.brackets_summary_lbl.setText(f"{n_avail} verified comparison(s) available.")
+            self.brackets_summary_lbl.setStyleSheet("color: #475569; font-size: 11px;")
+        else:
+            self.brackets_summary_lbl.setText("No brackets yet — draw or run a test.")
+            self.brackets_summary_lbl.setStyleSheet("color: #475569; font-size: 11px;")
+
+    def _on_canvas_click(self, event: Any) -> None:
+        if not self._draw_bracket_mode or event.inaxes is None or event.xdata is None:
+            return
+        if not self._plotted_groups:
+            return
+        idx = int(round(float(event.xdata)))
+        if 0 <= idx < len(self._plotted_groups):
+            self.handle_group_click(self._plotted_groups[idx], auto_dialog=True)
+
+    def handle_group_click(self, group_name: str, *, auto_dialog: bool = True) -> dict[str, Any] | None:
+        """Handle clicking a group in Draw-Bracket mode. Returns added bracket when paired."""
+        if group_name not in self._plotted_groups:
+            return None
+        if self._draw_first_group is None:
+            self._draw_first_group = group_name
+            self.brackets_summary_lbl.setText(f"Group 1: '{group_name}' — click Group 2 (Esc cancels).")
+            self.brackets_summary_lbl.setStyleSheet("color: #0072B2; font-weight: 600; font-size: 11px;")
+            return None
+        if group_name == self._draw_first_group:
+            return None
+        g1, g2 = self._draw_first_group, group_name
+        self._draw_first_group = None
+        pk = frozenset((g1, g2))
+        match = next((b for b in self._stat_brackets if frozenset((b["g1"], b["g2"])) == pk), None)
+
+        if auto_dialog:
+            dlg = AddComparisonDialog(self._plotted_groups, self._stat_brackets, initial_g1=g1, initial_g2=g2, parent=self)
+            if dlg.exec():
+                ann = dlg.get_annotation()
+                self._stat_annotations.append(ann)
+                self._ensure_brackets_checked()
+                self._on_user_change()
+                return ann
+            if dlg.run_test_requested:
+                self.set_draw_bracket_mode(False)
+                self.analyzeRequested.emit()
+            return None
+
+        # Headless / quick click path: prefer matching verified result
+        if match is not None:
+            return self.add_comparison_bracket(
+                match["g1"],
+                match["g2"],
+                p=float(match["p"]),
+                source="verified",
+                run_id=str(match.get("run_id", "")),
+                analysis_id=str(match.get("analysis_id", "")),
+                method_id=str(match.get("method_id", "")),
+            )
+        return None
+
+    def _ensure_brackets_checked(self) -> None:
+        if not self.brackets_chk.isChecked():
+            self.brackets_chk.blockSignals(True)
+            self.brackets_chk.setChecked(True)
+            self.brackets_chk.blockSignals(False)
+
+    def add_comparison_bracket(
+        self,
+        g1: str,
+        g2: str,
+        *,
+        p: float | None = None,
+        label: str = "",
+        source: str = "manual",
+        run_id: str = "",
+        analysis_id: str = "",
+        method_id: str = "",
+        tier: int | None = None,
+        y_offset: float = 0.0,
+    ) -> dict[str, Any]:
+        ann: dict[str, Any] = {
+            "id": _uid_bracket(),
+            "g1": str(g1),
+            "g2": str(g2),
+            "source": str(source),
+            "p": float(p) if p is not None else None,
+            "label": str(label or ""),
+            "run_id": str(run_id or ""),
+            "analysis_id": str(analysis_id or ""),
+            "method_id": str(method_id or ""),
+            "tier": tier,
+            "y_offset": float(y_offset),
+            "visible": True,
+        }
+        self._stat_annotations.append(ann)
+        self._ensure_brackets_checked()
+        self._on_user_change()
+        return ann
+
+    def import_verified_brackets(self, *, significant_only: bool = False) -> int:
+        existing_keys = {
+            (frozenset((a.get("g1", ""), a.get("g2", ""))), str(a.get("run_id", "")))
+            for a in self._stat_annotations
+            if a.get("source") == "verified"
+        }
+        gset = set(self._plotted_groups)
+        added = 0
+        for br in self._stat_brackets:
+            if gset and (br["g1"] not in gset or br["g2"] not in gset):
+                continue
+            if significant_only and float(br["p"]) >= 0.05:
+                continue
+            key = (frozenset((br["g1"], br["g2"])), str(br.get("run_id", "")))
+            if key in existing_keys:
+                continue
+            existing_keys.add(key)
+            self._stat_annotations.append({
+                "id": _uid_bracket(),
+                "g1": br["g1"],
+                "g2": br["g2"],
+                "source": "verified",
+                "p": float(br["p"]),
+                "label": "",
+                "run_id": str(br.get("run_id", "")),
+                "analysis_id": str(br.get("analysis_id", "")),
+                "method_id": str(br.get("method_id", "")),
+                "tier": None,
+                "y_offset": 0.0,
+                "visible": True,
+            })
+            added += 1
+        if added > 0:
+            self._ensure_brackets_checked()
+            self._on_user_change()
+        return added
+
+    def clear_comparison_brackets(self) -> None:
+        self._stat_annotations.clear()
+        self._on_user_change()
+
+    def open_comparisons_dialog(self) -> None:
+        dlg = ComparisonBracketsDialog(
+            self._plotted_groups,
+            self._stat_annotations,
+            self._stat_brackets,
+            options=self.get_style(),
+            parent=self,
+        )
+        if dlg.exec():
+            self._stat_annotations = dlg.get_annotations()
+            opts = dlg.get_options()
+            prev = self._suppress_emit
+            self._suppress_emit = True
+            try:
+                for cb, key in (
+                    (self.bracket_fmt_combo, "bracket_format"),
+                    (self.bracket_style_combo, "bracket_line_style"),
+                ):
+                    idx = cb.findData(opts[key])
+                    if idx >= 0:
+                        cb.setCurrentIndex(idx)
+                self.bracket_hide_ns_chk.setChecked(bool(opts["bracket_hide_ns"]))
+                self.bracket_spacing_spin.setValue(float(opts["bracket_spacing"]))
+                if self._stat_annotations:
+                    self._ensure_brackets_checked()
+            finally:
+                self._suppress_emit = prev
+            self._on_user_change()
+        elif dlg.run_test_requested:
+            self.analyzeRequested.emit()
+
+    def _update_export_gate(self, report: PlotReport) -> None:
+        blocking: list[str] = []
+        if self._has_error:
+            blocking.append("Linked analysis is in ERROR state.")
+        if self._is_stale:
+            blocking.append("STALE — underlying data changed; re-run analysis first.")
+        blocking.extend(report.blocking_issues)
+
+        is_blocked = bool(blocking)
+        for b in (self.btn_svg, self.btn_pdf, self.btn_png, self.btn_tiff):
+            b.setEnabled(not is_blocked)
+
+        proof = self.current_proofing_mode()
+        proof_suffix = f" · Proofing: {proof}" if proof != "none" else ""
+        if is_blocked:
+            reason = blocking[0]
+            if len(reason) > 78:
+                reason = reason[:75] + "…"
+            self.stale_lbl.setText(f"Export blocked: {reason}")
+            self.stale_lbl.setStyleSheet("color: #8f2f21; font-weight: 600;")
+            self.stale_lbl.setToolTip("\n".join(blocking))
+        elif report.warnings:
+            w0 = report.warnings[0]
+            if len(w0) > 68:
+                w0 = w0[:65] + "…"
+            self.stale_lbl.setText(f"Ready ({len(report.warnings)} warning{'s' if len(report.warnings) > 1 else ''}): {w0}{proof_suffix}")
+            self.stale_lbl.setStyleSheet("color: #7a4b0b; font-weight: 600;")
+            self.stale_lbl.setToolTip("\n".join(report.warnings))
+        else:
+            self.stale_lbl.setText(f"Publication export ready{proof_suffix}")
+            self.stale_lbl.setStyleSheet("color: #1f7a68; font-weight: 500;")
+            self.stale_lbl.setToolTip("No blocking issues or warnings.")
+
     def render(self) -> None:
+        preset = PLOT_PRESETS.get(self.current_preset_key(), PLOT_PRESETS["journal_90mm"])
+        self.fig.set_size_inches(preset.width_mm * MM, preset.height_mm * MM, forward=False)
+        self.fig.set_dpi(preset.screen_dpi)
         self.fig.clear()
         ax = self.fig.add_subplot(111)
         display_title = self.title_edit.text().strip() or self._title
-        render_plot_to_axes(
+        render_style = self.get_style()
+        render_style["proofing"] = self.current_proofing_mode()
+        report = render_plot_to_axes(
             ax,
             display_title,
             self._cols,
             self._rows,
-            self.plot_type.currentData(),
-            self.get_style(),
+            self.current_plot_type(),
+            render_style,
             verified_fit=self._verified_fit,
             stat_brackets=self._stat_brackets,
         )
-        self.fig.tight_layout()
+        self._last_report = report
+        self._plotted_groups = list(report.metadata.get("groups") or [])
+        self._refresh_bracket_summary()
+        self.caption_box.setPlainText(
+            build_figure_caption(
+                display_title,
+                self._cols,
+                self._rows,
+                self.current_plot_type(),
+                style=self.get_style(),
+                verified_fit=self._verified_fit,
+                report=report,
+            )
+        )
+        self._update_export_gate(report)
         self.canvas.draw_idle()
 
-    def export_figure(self, fmt: str) -> None:
-        if self._is_stale or self._has_error:
-            QMessageBox.warning(self, "Export blocked", "Re-run the stale or failed analysis before exporting.")
-            return
-        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in self._title)
-        path, _ = QFileDialog.getSaveFileName(self, f"Export {fmt.upper()}", f"{safe_name}.{fmt}", f"{fmt.upper()} (*.{fmt})")
-        if not path:
-            return
-        dpi = 300 if fmt == "tiff" else None
-        self.fig.savefig(Path(path), format=fmt, dpi=dpi, bbox_inches="tight", facecolor="#ffffff")
+    def export_to_path(self, output_path: str | Path, fmt: str) -> bool:
+        return self.export_figure(fmt, output_path=output_path)
+
+    def export_figure(self, fmt: str, output_path: str | Path | None = None) -> bool:
+        reasons: list[str] = []
+        if self._has_error:
+            reasons.append("Linked analysis is in ERROR state.")
+        if self._is_stale:
+            reasons.append("STALE — re-run analysis before exporting.")
+        if self._last_report is not None and not self._last_report.is_exportable:
+            reasons.extend(self._last_report.blocking_issues)
+        if reasons:
+            if output_path is None:
+                QMessageBox.warning(self, "Export blocked", "\n".join(reasons))
+            return False
+
+        if output_path is None:
+            safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in self._title)
+            path, _ = QFileDialog.getSaveFileName(self, f"Export {fmt.upper()}", f"{safe_name}.{fmt}", f"{fmt.upper()} (*.{fmt})")
+            if not path:
+                return False
+            target = Path(path)
+        else:
+            target = Path(output_path)
+
+        display_title = self.title_edit.text().strip() or self._title
+        report = export_plot_figure(
+            target,
+            fmt,
+            display_title,
+            self._cols,
+            self._rows,
+            self.current_plot_type(),
+            style=self.get_style(),
+            verified_fit=self._verified_fit,
+            stat_brackets=self._stat_brackets,
+        )
+        if not report.is_exportable:
+            if output_path is None:
+                QMessageBox.warning(self, "Export blocked", "\n".join(report.blocking_issues))
+            return False
+        return True

@@ -15,8 +15,12 @@ from typing import Any
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QUndoCommand, QUndoStack
 
-from biostat_studio.core.io_tabular import format_cell_for_display, parse_cell_value
-from biostat_studio.core.models import ColumnMeta, ColumnRole
+from biostat_studio.core.io_tabular import (
+    format_cell_for_display,
+    infer_column_roles,
+    parse_cell_value,
+)
+from biostat_studio.core.models import ColumnMeta, ColumnRole, TableType
 
 
 def _clone_cols(cols: list[ColumnMeta]) -> list[ColumnMeta]:
@@ -152,6 +156,7 @@ class BioStatTableModel(QAbstractTableModel):
         self._rows: list[list[Any]] = _clone_rows(rows or [])
         self._excluded: set[tuple[int, int]] = set()
         self._editable = editable
+        self.table_type: TableType | None = None
         self.undo_stack = undo_stack if undo_stack is not None else QUndoStack(self)
         self._normalize_rect()
 
@@ -191,6 +196,10 @@ class BioStatTableModel(QAbstractTableModel):
             if isinstance(val, (int, float)):
                 return int(Qt.AlignRight | Qt.AlignVCenter)
             return int(Qt.AlignLeft | Qt.AlignVCenter)
+        if role == Qt.ForegroundRole:
+            if (r, c) in self._excluded:
+                return QBrush(QColor("#991b1b"))
+            return QBrush(QColor("#16202a"))
         if role == Qt.BackgroundRole:
             if (r, c) in self._excluded:
                 return QBrush(QColor("#fce8e6"))
@@ -253,11 +262,13 @@ class BioStatTableModel(QAbstractTableModel):
         rows: list[list[Any]],
         clear_undo: bool = True,
         excluded_cells: list[list[int]] | None = None,
+        table_type: TableType | None = None,
     ) -> None:
         self.beginResetModel()
         self._columns = _clone_cols(columns)
         self._rows = _clone_rows(rows)
         self._excluded = {(int(r), int(c)) for r, c in (excluded_cells or [])}
+        self.table_type = table_type
         self._normalize_rect()
         self.endResetModel()
         if clear_undo:
@@ -288,21 +299,26 @@ class BioStatTableModel(QAbstractTableModel):
         raw_hdr = matrix[0]
         body = [list(r) for r in matrix[1:]]
         n_cols = max(len(raw_hdr), max((len(r) for r in body), default=0))
-        new_cols: list[ColumnMeta] = []
+        col_names: list[str] = []
         seen: dict[str, int] = {}
         for i in range(n_cols):
             val = raw_hdr[i] if i < len(raw_hdr) else None
             base = str(val).strip() if val is not None and str(val).strip() != "" else f"Col_{i + 1}"
             cnt = seen.get(base, 0)
             seen[base] = cnt + 1
-            cname = base if cnt == 0 else f"{base}_{cnt + 1}"
-            role = ColumnRole.VALUE
-            if i < len(self._columns):
-                role = self._columns[i].role
-            new_cols.append(ColumnMeta(name=cname, role=role))
+            col_names.append(base if cnt == 0 else f"{base}_{cnt + 1}")
         for r in body:
             if len(r) < n_cols:
                 r.extend([None] * (n_cols - len(r)))
+        inferred = infer_column_roles(col_names, body, table_type=self.table_type, prev_cols=self._columns)
+        if (
+            n_cols >= 2
+            and (len(raw_hdr) == 0 or raw_hdr[0] is None or str(raw_hdr[0]).strip() == "")
+            and inferred[0] in (ColumnRole.LABEL, ColumnRole.SUBJECT, ColumnRole.SUBUNIT)
+            and "Row_Label" not in col_names[1:]
+        ):
+            col_names[0] = "Row_Label"
+        new_cols = [ColumnMeta(name=cname, role=role) for cname, role in zip(col_names, inferred)]
         self.undo_stack.push(ReplaceTableCommand(self, new_cols, body, label, new_excluded=set()))
 
     def promote_first_row_to_headers(self) -> None:

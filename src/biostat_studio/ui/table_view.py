@@ -139,12 +139,12 @@ class GroupedHeaderView(QHeaderView):
             painter.setPen(QPen(QColor("#c6d0db")))
             painter.drawRect(rect.adjusted(0, 0, -1, -1))
             accent = QColor(ROLE_BADGE_COLORS.get(cols[c].role.value, "#64748b"))
-            painter.fillRect(QRect(x, total_h - 3, w, 3), accent)
+            painter.fillRect(QRect(x, total_h - 4, w, 4), accent)
             painter.setPen(QColor("#1e293b"))
             f = painter.font()
             f.setBold(True)
             painter.setFont(f)
-            painter.drawText(rect.adjusted(4, 0, -4, -3), Qt.AlignCenter, cols[c].name)
+            painter.drawText(rect.adjusted(4, 0, -4, -4), Qt.AlignCenter, cols[c].name)
 
         painter.end()
 
@@ -161,7 +161,7 @@ class GroupedHeaderView(QHeaderView):
             if x + w < 0 or x > self.viewport().width():
                 continue
             accent = QColor(ROLE_BADGE_COLORS.get(col.role.value, "#64748b"))
-            painter.fillRect(QRect(x + 1, h - 3, max(0, w - 2), 3), accent)
+            painter.fillRect(QRect(x + 1, h - 4, max(0, w - 2), 4), accent)
         painter.end()
 
 
@@ -169,6 +169,7 @@ class BioStatTableView(QTableView):
     """Spreadsheet view with Excel Ctrl+C / Ctrl+V, auto-expand, decimal locale, range analysis."""
 
     analyzeSelectionRequested = Signal(int, int, int, int)  # min_r, max_r, min_c, max_c
+    headerLikeRowPasted = Signal(bool)
     statusHint = Signal(str)
 
     def __init__(self, editable: bool = True, parent=None) -> None:
@@ -185,7 +186,7 @@ class BioStatTableView(QTableView):
         self.setAlternatingRowColors(True)
         self.setSelectionMode(QTableView.ExtendedSelection)
         self.setSelectionBehavior(QTableView.SelectItems)
-        self.horizontalHeader().setDefaultSectionSize(118)
+        self.horizontalHeader().setDefaultSectionSize(132)
         self.verticalHeader().setDefaultSectionSize(26)
         self.setCornerButtonEnabled(True)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -244,7 +245,7 @@ class BioStatTableView(QTableView):
             max(i.column() for i in indexes),
         )
 
-    def paste_from_clipboard(self, with_headers: bool = False) -> None:
+    def paste_from_clipboard(self, with_headers: bool = False, force_raw: bool = False) -> None:
         model = self.model()
         if not isinstance(model, BioStatTableModel) or not self._editable:
             return
@@ -253,21 +254,36 @@ class BioStatTableView(QTableView):
             return
         if self.decimal_separator == "." and detect_decimal_comma_tokens(text) > 0:
             self.statusHint.emit(
-                "Note: decimal-comma values detected (e.g. '1,28'). Switch toolbar 'Decimal: ,' and re-paste to parse as numbers."
+                "Note: decimal-comma values detected (e.g. '1,28'). Switch toolbar 'Dec: ,' and re-paste to parse as numbers."
             )
         matrix = parse_clipboard_tsv(text, decimal_separator=self.decimal_separator)
         if not matrix:
             return
-        if with_headers:
+        cur = self.currentIndex()
+        top_r = cur.row() if cur.isValid() else 0
+        left_c = cur.column() if cur.isValid() else 0
+        table_is_blank = all(v is None for r in model.get_rows() for v in r)
+        auto_hdr = (not force_raw) and (
+            with_headers or (((top_r == 0 and left_c == 0) or table_is_blank) and looks_like_header_row(matrix))
+        )
+        if auto_hdr:
             model.apply_paste_with_headers(matrix, label="Paste with headers")
+            self.headerLikeRowPasted.emit(False)
+            self.statusHint.emit(
+                "Detected column headers in Row 1 and applied them automatically (Ctrl+Z to undo, or right-click → 'Paste raw' to keep in Row 1)."
+            )
         else:
-            cur = self.currentIndex()
-            top_r = cur.row() if cur.isValid() else 0
-            left_c = cur.column() if cur.isValid() else 0
             model.apply_paste(top_r, left_c, matrix, label="Paste from Excel")
-            if top_r == 0 and left_c == 0 and looks_like_header_row(matrix):
+            self.headerLikeRowPasted.emit(looks_like_header_row(model.get_rows()))
+            if (
+                not force_raw
+                and len(matrix) >= 2
+                and len(matrix[0]) >= 3
+                and isinstance(matrix[0][0], str)
+                and all(isinstance(v, (int, float)) for v in matrix[0][1:] if v is not None)
+            ):
                 self.statusHint.emit(
-                    "Row 1 looks like column headers — use 'Promote row 1 → headers' or Ctrl+Shift+V."
+                    "Column 1 contains row labels while values run horizontally — click 'Transpose' on the toolbar if your headers are in Column 1."
                 )
         self.horizontalHeader().updateGeometry()
         self.horizontalHeader().viewport().update()
@@ -319,7 +335,8 @@ class BioStatTableView(QTableView):
         idx = self.indexAt(pos)
         menu = QMenu(self)
         act_copy = menu.addAction("Copy (Ctrl+C)")
-        act_paste = menu.addAction("Paste from Excel (Ctrl+V)")
+        act_paste = menu.addAction("Paste from Excel (auto-headers, Ctrl+V)")
+        act_paste_raw = menu.addAction("Paste raw (keep Row 1 as data)")
         act_paste_hdr = menu.addAction("Paste with headers (Ctrl+Shift+V)")
         act_promote = menu.addAction("Promote row 1 → column headers")
         act_clear = menu.addAction("Clear cells → Blank (Del)")
@@ -333,6 +350,8 @@ class BioStatTableView(QTableView):
             self.copy_selection_to_clipboard()
         elif chosen == act_paste:
             self.paste_from_clipboard(with_headers=False)
+        elif chosen == act_paste_raw:
+            self.paste_from_clipboard(with_headers=False, force_raw=True)
         elif chosen == act_paste_hdr:
             self.paste_from_clipboard(with_headers=True)
         elif chosen == act_promote:

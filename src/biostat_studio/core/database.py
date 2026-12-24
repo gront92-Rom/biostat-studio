@@ -155,10 +155,12 @@ class BioStatDatabase:
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA_SQL)
-        # Non-destructive schema migration for v0.3 excluded_json column
+        # Non-destructive schema migrations (v0.3 excluded_json, v0.4 is_archived)
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(tables)").fetchall()}
         if "excluded_json" not in cols:
             self.conn.execute("ALTER TABLE tables ADD COLUMN excluded_json TEXT NOT NULL DEFAULT '[]'")
+        if "is_archived" not in cols:
+            self.conn.execute("ALTER TABLE tables ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0")
         self.conn.commit()
 
     def close(self) -> None:
@@ -262,11 +264,17 @@ class BioStatDatabase:
             excluded_cells=json.loads(excl_raw or "[]"),
         )
 
-    def list_tables(self, project_id: str) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            "SELECT table_id, name, table_type, revision, data_sha256, updated_utc FROM tables WHERE project_id=? ORDER BY created_utc ASC",
-            (project_id,),
-        ).fetchall()
+    def list_tables(self, project_id: str, include_archived: bool = False) -> list[dict[str, Any]]:
+        if include_archived:
+            rows = self.conn.execute(
+                "SELECT table_id, name, table_type, revision, data_sha256, updated_utc, is_archived FROM tables WHERE project_id=? ORDER BY created_utc ASC",
+                (project_id,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT table_id, name, table_type, revision, data_sha256, updated_utc, is_archived FROM tables WHERE project_id=? AND is_archived=0 ORDER BY created_utc ASC",
+                (project_id,),
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def update_table_data(
@@ -332,6 +340,14 @@ class BioStatDatabase:
         now = utc_now_iso()
         with self.conn:
             self.conn.execute("UPDATE tables SET name=?, updated_utc=? WHERE table_id=?", (new_name, now, table_id))
+
+    def archive_table(self, table_id: str) -> None:
+        """Non-destructively hide a table while preserving immutable table_snapshots."""
+        now = utc_now_iso()
+        with self.conn:
+            self.conn.execute("UPDATE tables SET is_archived=1, updated_utc=? WHERE table_id=?", (now, table_id))
+            self.conn.execute("DELETE FROM graphs WHERE table_id=?", (table_id,))
+            self.conn.execute("DELETE FROM analyses WHERE table_id=?", (table_id,))
 
     def list_snapshots(self, table_id: str) -> list[dict[str, Any]]:
         rows = self.conn.execute(
@@ -399,6 +415,15 @@ class BioStatDatabase:
             d["is_stale"] = bool(d["is_stale"])
             out.append(d)
         return out
+
+    def rename_analysis(self, analysis_id: str, new_name: str) -> None:
+        now = utc_now_iso()
+        with self.conn:
+            self.conn.execute("UPDATE analyses SET name=?, updated_utc=? WHERE analysis_id=?", (new_name, now, analysis_id))
+
+    def delete_analysis(self, analysis_id: str) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM analyses WHERE analysis_id=?", (analysis_id,))
 
     def get_analysis_spec(self, analysis_id: str) -> tuple[AnalysisSpec, bool, str | None]:
         r = self.conn.execute("SELECT * FROM analyses WHERE analysis_id=?", (analysis_id,)).fetchone()
@@ -500,6 +525,30 @@ class BioStatDatabase:
                 )
         spec.graph_id = gid
         return spec
+
+    def get_graph(self, graph_id: str) -> GraphSpec:
+        r = self.conn.execute("SELECT * FROM graphs WHERE graph_id=?", (graph_id,)).fetchone()
+        if not r:
+            raise KeyError(f"Graph not found: {graph_id}")
+        return GraphSpec(
+            graph_id=r["graph_id"],
+            project_id=r["project_id"],
+            table_id=r["table_id"],
+            analysis_id=r["analysis_id"],
+            name=r["name"],
+            graph_type=r["graph_type"],
+            options=json.loads(r["options_json"]),
+            is_stale=bool(r["is_stale"]),
+        )
+
+    def rename_graph(self, graph_id: str, new_name: str) -> None:
+        now = utc_now_iso()
+        with self.conn:
+            self.conn.execute("UPDATE graphs SET name=?, updated_utc=? WHERE graph_id=?", (new_name, now, graph_id))
+
+    def delete_graph(self, graph_id: str) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM graphs WHERE graph_id=?", (graph_id,))
 
     def list_graphs(self, project_id: str) -> list[GraphSpec]:
         rows = self.conn.execute(

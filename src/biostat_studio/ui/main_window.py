@@ -6,13 +6,17 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
+    QPushButton,
     QSizePolicy,
     QSplitter,
     QStatusBar,
@@ -31,10 +35,14 @@ from biostat_studio.core.dual_view import detect_pseudoreplication, spreadsheet_
 from biostat_studio.core.io_tabular import (
     export_tabular_file,
     import_tabular_file,
+    looks_like_header_row,
     transpose_matrix,
 )
 from biostat_studio.core.models import (
+    AnalysisResult,
     AnalysisSpec,
+    ColumnMeta,
+    ColumnRole,
     ExportBlockedError,
     GraphSpec,
     TableData,
@@ -44,13 +52,19 @@ from biostat_studio.core.prism_pzfx import import_prism_pzfx
 from biostat_studio.core.provenance import canonical_table_sha256, export_standalone_zip_bundle
 from biostat_studio.core.registry import get_engine
 from biostat_studio.ui.analyze_dialog import AnalyzeDialog
-from biostat_studio.ui.graph_view import GraphView
+from biostat_studio.ui.graph_view import (
+    GraphView,
+    extract_stat_brackets,
+    extract_stat_brackets_from_results,
+    extract_verified_fit,
+    infer_default_plot_type,
+)
 from biostat_studio.ui.layout_view import LayoutView
 from biostat_studio.ui.new_table_dialog import NewTableDialog
 from biostat_studio.ui.results_view import ResultsView
 from biostat_studio.ui.table_model import BioStatTableModel
 from biostat_studio.ui.table_view import BioStatTableView
-from biostat_studio.ui.theme import APP_QSS
+from biostat_studio.ui.theme import apply_light_theme
 from biostat_studio.validation.reference_cases import all_demo_tables
 from biostat_studio.workers.python_runner import run_python_analysis
 from biostat_studio.workers.r_runner import run_r_analysis
@@ -59,16 +73,19 @@ from biostat_studio.workers.r_runner import run_r_analysis
 class MainWindow(QMainWindow):
     def __init__(self, db_path: str | Path | None = None) -> None:
         super().__init__()
-        self.setWindowTitle("BioStat Studio v0.3 — Offline Biostatistics Workbench")
-        self.resize(1320, 820)
-        self.setStyleSheet(APP_QSS)
+        apply_light_theme()
+        self.setWindowTitle("BioStat Studio v0.4 — Offline Biostatistics Workbench")
+        self.resize(1340, 840)
 
         self.runtime = detect_runtime()
         target_db = Path(db_path) if db_path else (DEFAULT_DATA_DIR / "biostat_workspace.sqlite")
         self.db = BioStatDatabase(target_db)
         self.project_id = self._ensure_project()
         self._active_table: TableData | None = None
+        self._sheet_table_id: str | None = None
         self._active_analysis_id: str | None = None
+        self._active_graph_id: str | None = None
+        self._table_graph_state: dict[str, tuple[str, dict[str, Any]]] = {}
         self._suppress_save = False
 
         self._save_timer = QTimer(self)
@@ -84,6 +101,7 @@ class MainWindow(QMainWindow):
         tables = self.db.list_tables(self.project_id)
         if tables:
             self._load_table(tables[0]["table_id"])
+            self._highlight_tree_item("table", tables[0]["table_id"])
 
     def _ensure_project(self) -> str:
         projects = self.db.list_projects()
@@ -100,17 +118,21 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         self.addToolBar(tb)
 
-        def add_btn(label: str, slot: Any, object_name: str = "") -> QToolButton:
+        def add_btn(label: str, slot: Any, object_name: str = "", tooltip: str = "") -> QToolButton:
             btn = QToolButton()
             btn.setText(label)
             if object_name:
                 btn.setObjectName(object_name)
+            if tooltip:
+                btn.setToolTip(tooltip)
             btn.clicked.connect(slot)
             tb.addWidget(btn)
             return btn
 
         add_btn("Import", self._import_file)
         add_btn("New table", self._new_table)
+        add_btn("Paste", lambda: self._paste_to_sheet(with_headers=False), tooltip="Paste from Excel (auto-detects Row 1 headers, Ctrl+V)")
+        add_btn("Row 1 → Hdr", self._promote_row1_headers, tooltip="Promote Row 1 cells to column headers")
         add_btn("Transpose", self._transpose_active)
         tb.addSeparator()
         add_btn("Analyze", self._open_analyze_dialog, "primaryBtn")
@@ -135,11 +157,12 @@ class MainWindow(QMainWindow):
 
         r_status = "R ready" if self.runtime.rscript_exe else "R missing"
         r_color = "#1f7a68" if self.runtime.rscript_exe else "#9a6012"
-        self.runtime_pill = QLabel(f"Py {self.runtime.python_version}  ·  {r_status}  ·  Offline")
+        py_short = ".".join(self.runtime.python_version.split(".")[:2])
+        self.runtime_pill = QLabel(f"Py {py_short} · {r_status} · Offline")
         self.runtime_pill.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.runtime_pill.setStyleSheet(
             f"background: #f8fafc; border: 1px solid #d8dee6; color: {r_color}; "
-            f"border-radius: 10px; padding: 4px 10px; font-size: 12px; font-weight: 600;"
+            f"border-radius: 10px; padding: 3px 8px; font-size: 11.5px; font-weight: 600;"
         )
         tb.addWidget(self.runtime_pill)
 
@@ -155,7 +178,9 @@ class MainWindow(QMainWindow):
         llay.addWidget(hdr)
         self.project_tree = QTreeWidget()
         self.project_tree.setHeaderHidden(True)
+        self.project_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.project_tree.itemClicked.connect(self._on_tree_click)
+        self.project_tree.customContextMenuRequested.connect(self._on_tree_context_menu)
         llay.addWidget(self.project_tree, 1)
         left.setMinimumWidth(235)
         left.setMaximumWidth(340)
@@ -175,6 +200,25 @@ class MainWindow(QMainWindow):
         self.pseudo_banner.setVisible(False)
         clay.addWidget(self.pseudo_banner)
 
+        # Dismissible 1-click header promotion bar
+        self.header_hint_bar = QFrame()
+        self.header_hint_bar.setStyleSheet(
+            "background: #eef4fa; border: 1px solid #c3d7ea; border-radius: 6px; padding: 2px 6px;"
+        )
+        hlay = QHBoxLayout(self.header_hint_bar)
+        hlay.setContentsMargins(8, 4, 8, 4)
+        hlbl = QLabel("Row 1 looks like column headers.")
+        hlbl.setStyleSheet("color: #1e4163; font-weight: 600; font-size: 12px;")
+        btn_promote = QPushButton("Promote Row 1 → Headers")
+        btn_promote.clicked.connect(self._promote_row1_headers)
+        btn_dismiss = QPushButton("Dismiss")
+        btn_dismiss.clicked.connect(lambda: self.header_hint_bar.setVisible(False))
+        hlay.addWidget(hlbl, 1)
+        hlay.addWidget(btn_promote)
+        hlay.addWidget(btn_dismiss)
+        self.header_hint_bar.setVisible(False)
+        clay.addWidget(self.header_hint_bar)
+
         self.workspace_tabs = QTabWidget()
 
         # Spreadsheet view (primary!)
@@ -183,6 +227,7 @@ class MainWindow(QMainWindow):
         self.sheet_view = BioStatTableView(editable=True)
         self.sheet_view.setModel(self.sheet_model)
         self.sheet_view.analyzeSelectionRequested.connect(self._open_analyze_selection)
+        self.sheet_view.headerLikeRowPasted.connect(self.header_hint_bar.setVisible)
         self.sheet_view.statusHint.connect(lambda msg: self.status_bar.showMessage(msg, 7000))
         self.workspace_tabs.addTab(self.sheet_view, "Spreadsheet view")
 
@@ -196,10 +241,13 @@ class MainWindow(QMainWindow):
         self.results_view = ResultsView()
         self.results_view.rerunRequested.connect(self._rerun_analysis)
         self.results_view.exportBundleRequested.connect(self._export_analysis_bundle)
+        self.results_view.plotRequested.connect(self._plot_analysis_in_graph)
         self.workspace_tabs.addTab(self.results_view, "Results")
 
         # Graph view
         self.graph_view = GraphView()
+        self.graph_view.graphChanged.connect(self._on_graph_changed)
+        self.graph_view.analyzeRequested.connect(self._open_analyze_from_graph)
         self.workspace_tabs.addTab(self.graph_view, "Graph")
 
         # Multi-panel Figure Layout (A–D)
@@ -208,14 +256,28 @@ class MainWindow(QMainWindow):
 
         clay.addWidget(self.workspace_tabs, 1)
         splitter.addWidget(center)
-        splitter.setSizes([255, 1050])
+        splitter.setSizes([255, 1070])
         self.setCentralWidget(splitter)
 
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
 
     # ── Tree management ───────────────────────────────────────────────────
+    def _highlight_tree_item(self, kind: str, obj_id: str) -> None:
+        for i in range(self.project_tree.topLevelItemCount()):
+            grp = self.project_tree.topLevelItem(i)
+            for j in range(grp.childCount()):
+                ch = grp.child(j)
+                if ch.data(0, Qt.UserRole) == (kind, obj_id):
+                    self.project_tree.setCurrentItem(ch)
+                    return
+
     def _refresh_tree(self) -> None:
+        cur_payload = None
+        cur_it = self.project_tree.currentItem()
+        if cur_it is not None:
+            cur_payload = cur_it.data(0, Qt.UserRole)
+
         self.project_tree.clear()
         grp_tbl = QTreeWidgetItem(["Data tables"])
         grp_anl = QTreeWidgetItem(["Analyses"])
@@ -253,26 +315,134 @@ class MainWindow(QMainWindow):
 
         for g in (grp_tbl, grp_anl, grp_grp):
             g.setExpanded(True)
+        if cur_payload:
+            self._highlight_tree_item(cur_payload[0], cur_payload[1])
         self._refresh_layout_sources()
+
+    def _on_tree_context_menu(self, pos: Any) -> None:
+        item = self.project_tree.itemAt(pos)
+        if not item:
+            return
+        payload = item.data(0, Qt.UserRole)
+        if not payload:
+            return
+        kind, obj_id = payload
+        menu = QMenu(self)
+        act_rename = menu.addAction("Rename…")
+        act_rerun = menu.addAction("Re-run analysis") if kind == "analysis" else None
+        act_remove = menu.addAction("Archive table…" if kind == "table" else "Remove…")
+        chosen = menu.exec(self.project_tree.viewport().mapToGlobal(pos))
+        if not chosen:
+            return
+        if chosen == act_rerun and kind == "analysis":
+            self._rerun_analysis(obj_id)
+            return
+        if chosen == act_rename:
+            old_name = item.text(0).split("  [")[0]
+            new_name, ok = QInputDialog.getText(self, "Rename", "New name:", text=old_name)
+            if ok and new_name.strip():
+                clean = new_name.strip()
+                if kind == "table":
+                    self.db.rename_table(obj_id, clean)
+                    if self._active_table and self._active_table.table_id == obj_id:
+                        self._active_table = self.db.get_table(obj_id)
+                        self._update_header_status(self._active_table)
+                elif kind == "analysis":
+                    self.db.rename_analysis(obj_id, clean)
+                elif kind == "graph":
+                    self.db.rename_graph(obj_id, clean)
+                self._refresh_tree()
+            return
+        if chosen == act_remove:
+            label = "Archive this table (snapshots stay immutable in SQLite)?" if kind == "table" else f"Remove this {kind}?"
+            if QMessageBox.question(self, "Confirm", label) != QMessageBox.Yes:
+                return
+            if kind == "table":
+                self.db.archive_table(obj_id)
+                self._table_graph_state.pop(obj_id, None)
+                if self._active_table and self._active_table.table_id == obj_id:
+                    self._active_table = None
+                    self._sheet_table_id = None
+                    self._active_graph_id = None
+                    self._active_analysis_id = None
+                    remaining = self.db.list_tables(self.project_id)
+                    if remaining:
+                        self._load_table(remaining[0]["table_id"])
+            elif kind == "analysis":
+                self.db.delete_analysis(obj_id)
+                if self._active_analysis_id == obj_id:
+                    self._active_analysis_id = None
+                    self.results_view.show_result(None)
+            elif kind == "graph":
+                self.db.delete_graph(obj_id)
+                if self._active_graph_id == obj_id:
+                    self._active_graph_id = None
+            self._refresh_tree()
+
+    def _verified_results_for_table(self, table_id: str) -> list[AnalysisResult]:
+        out: list[AnalysisResult] = []
+        for a in self.db.list_analyses(self.project_id):
+            if a["table_id"] != table_id or a["is_stale"]:
+                continue
+            res = self.db.get_latest_run(a["analysis_id"])
+            if res is not None and res.status == "ok" and not res.is_stale:
+                out.append(res)
+        return out
 
     def _refresh_layout_sources(self) -> None:
         sources: list[dict[str, Any]] = []
         analyses_by_tbl: dict[str, list[dict[str, Any]]] = {}
         for a in self.db.list_analyses(self.project_id):
             analyses_by_tbl.setdefault(a["table_id"], []).append(a)
-        for t in self.db.list_tables(self.project_id):
+
+        active_tables = self.db.list_tables(self.project_id)
+        active_tbl_ids = {t["table_id"] for t in active_tables}
+
+        # 1. Saved Graphs first (preserving user's chosen plot type, style, fit & brackets)
+        for gp in self.db.list_graphs(self.project_id):
+            if gp.table_id not in active_tbl_ids:
+                continue
+            tbl = self.db.get_table(gp.table_id)
+            scols, srows = spreadsheet_to_structured(tbl)
+            linked = self.db.get_latest_run(gp.analysis_id) if gp.analysis_id else None
+            has_err = bool(linked and linked.status != "ok")
+            g_title = gp.name if gp.name.lower().startswith("fig") else f"Fig: {gp.name}"
+            res_pool = [linked, *self._verified_results_for_table(gp.table_id)]
+            sources.append({
+                "id": f"graph:{gp.graph_id}",
+                "title": g_title,
+                "cols": scols,
+                "rows": srows,
+                "ptype": gp.graph_type,
+                "style": dict(gp.options or {}),
+                "verified_fit": extract_verified_fit(linked),
+                "stat_brackets": extract_stat_brackets_from_results(res_pool),
+                "is_stale": gp.is_stale,
+                "has_error": has_err,
+            })
+
+        # 2. Data tables as fallback sources
+        for t in active_tables:
             tbl = self.db.get_table(t["table_id"])
             scols, srows = spreadsheet_to_structured(tbl)
-            rep = detect_pseudoreplication(scols, srows)
             anls = analyses_by_tbl.get(t["table_id"], [])
             is_stale = any(a["is_stale"] for a in anls)
             has_err = any((self.db.get_latest_run(a["analysis_id"]) or type("X", (), {"status": "ok"})()).status != "ok" for a in anls)
+            saved_state = self._table_graph_state.get(tbl.table_id)
+            if saved_state is not None:
+                ptype, style = saved_state
+            else:
+                ptype = infer_default_plot_type(tbl.table_type, scols, srows)
+                style = {}
             sources.append({
                 "id": t["table_id"],
-                "title": tbl.name,
+                "title": f"Table: {tbl.name}",
                 "cols": scols,
                 "rows": srows,
-                "ptype": "superplot" if rep.is_detected else "grouped_scatter",
+                "ptype": ptype,
+                "style": dict(style),
+                "verified_fit": None,
+                "stat_brackets": extract_stat_brackets_from_results(self._verified_results_for_table(tbl.table_id)),
                 "is_stale": is_stale,
                 "has_error": has_err,
             })
@@ -303,15 +473,74 @@ class MainWindow(QMainWindow):
     def _load_table(self, table_id: str) -> None:
         tbl = self.db.get_table(table_id)
         self._active_table = tbl
+        # Reset active graph only when switching to a table that doesn't own it
+        if self._active_graph_id:
+            try:
+                gp = self.db.get_graph(self._active_graph_id)
+                if gp.table_id != table_id:
+                    self._active_graph_id = None
+            except KeyError:
+                self._active_graph_id = None
+        self._suppress_save = True
+        try:
+            self.sheet_model.load_table(
+                tbl.columns,
+                tbl.rows,
+                clear_undo=True,
+                excluded_cells=tbl.excluded_cells,
+                table_type=tbl.table_type,
+            )
+            self._sheet_table_id = tbl.table_id
+            if self.sheet_model.rowCount() >= 1 and self.sheet_model.columnCount() >= 1:
+                self.sheet_view.setCurrentIndex(self.sheet_model.index(0, 0))
+            self._refresh_structured_and_audit(tbl)
+        finally:
+            self._suppress_save = False
+        self.header_hint_bar.setVisible(looks_like_header_row(tbl.rows))
+        self.sheet_view.horizontalHeader().updateGeometry()
+        self.sheet_view.horizontalHeader().viewport().update()
+        self._update_header_status(tbl)
+        self._highlight_tree_item("table", tbl.table_id)
+
+    def _sync_sheet_to_table(self, tbl: TableData) -> None:
+        """Ensure sheet_model/struct_model reflect `tbl` before reassigning `_active_table`."""
+        if self._sheet_table_id == tbl.table_id:
+            return
+        if self._active_table is not None and self._sheet_table_id == self._active_table.table_id:
+            self._flush_active_table()
         self._suppress_save = True
         try:
             self.sheet_model.load_table(tbl.columns, tbl.rows, clear_undo=True, excluded_cells=tbl.excluded_cells)
-            self._refresh_structured_and_audit(tbl)
+            self._sheet_table_id = tbl.table_id
+            scols, srows = spreadsheet_to_structured(tbl, drop_missing_values=False)
+            self.struct_model.load_table(scols, srows, clear_undo=True)
         finally:
             self._suppress_save = False
         self.sheet_view.horizontalHeader().updateGeometry()
         self.sheet_view.horizontalHeader().viewport().update()
-        self._update_header_status(tbl)
+
+    def _resolve_graph_state_for_table(
+        self,
+        tbl: TableData,
+        scols: list[Any],
+        srows: list[list[Any]],
+        linked_res: AnalysisResult | None,
+    ) -> tuple[str, dict[str, Any]]:
+        if tbl.table_id in self._table_graph_state:
+            return self._table_graph_state[tbl.table_id]
+        # Prefer the active graph if it belongs to this table, otherwise latest saved graph for this table
+        if self._active_graph_id:
+            try:
+                gp = self.db.get_graph(self._active_graph_id)
+                if gp.table_id == tbl.table_id:
+                    return gp.graph_type, dict(gp.options or {})
+            except KeyError:
+                pass
+        tbl_graphs = [g for g in self.db.list_graphs(self.project_id) if g.table_id == tbl.table_id]
+        if tbl_graphs:
+            latest_gp = tbl_graphs[-1]
+            return latest_gp.graph_type, dict(latest_gp.options or {})
+        return infer_default_plot_type(tbl.table_type, scols, srows, linked_result=linked_res), {}
 
     def _refresh_structured_and_audit(self, tbl: TableData) -> None:
         scols, srows = spreadsheet_to_structured(tbl, drop_missing_values=False)
@@ -326,23 +555,51 @@ class MainWindow(QMainWindow):
         else:
             self.pseudo_banner.setVisible(False)
         linked_res = self.db.get_latest_run(self._active_analysis_id) if self._active_analysis_id else None
+        if linked_res and linked_res.table_id != tbl.table_id:
+            linked_res = None
         has_stale_anl = any(a["is_stale"] for a in self.db.list_analyses(self.project_id) if a["table_id"] == tbl.table_id)
-        has_err_anl = bool(linked_res and linked_res.table_id == tbl.table_id and linked_res.status != "ok")
+        has_err_anl = bool(linked_res and linked_res.status != "ok")
+        ptype, style_opts = self._resolve_graph_state_for_table(tbl, scols, srows, linked_res)
         self.graph_view.set_data(
             tbl.name,
             scols,
             srows,
             is_stale=has_stale_anl,
             has_error=has_err_anl,
-            preferred_type="superplot" if rep.is_detected else None,
-            linked_result=linked_res if (linked_res and linked_res.table_id == tbl.table_id) else None,
+            preferred_type=ptype,
+            linked_result=linked_res,
+            style_options=style_opts,
+            available_results=self._verified_results_for_table(tbl.table_id),
         )
+
+    def _on_graph_changed(self, ptype: str, style: dict[str, Any]) -> None:
+        if not self._active_table:
+            return
+        tid = self._active_table.table_id
+        self._table_graph_state[tid] = (ptype, dict(style))
+        target_gp: GraphSpec | None = None
+        if self._active_graph_id:
+            try:
+                gp = self.db.get_graph(self._active_graph_id)
+                if gp.table_id == tid:
+                    target_gp = gp
+            except KeyError:
+                self._active_graph_id = None
+        if target_gp is None:
+            tbl_graphs = [g for g in self.db.list_graphs(self.project_id) if g.table_id == tid]
+            if len(tbl_graphs) == 1:
+                target_gp = tbl_graphs[0]
+        if target_gp is not None:
+            target_gp.graph_type = ptype
+            target_gp.options = dict(style)
+            self.db.save_graph(target_gp)
+        self._refresh_layout_sources()
 
     def _update_header_status(self, tbl: TableData) -> None:
         self.table_banner.setText(f"{tbl.name}  ·  {tbl.table_type.value}")
         self.status_bar.showMessage(
             f"Rows: {tbl.row_count}  |  Cols: {tbl.col_count}  |  Rev: {tbl.revision}  |  "
-            f"SHA-256: {tbl.data_sha256[:12]}  |  Blank ≠ 0 enforced  |  Raw snapshot locked in SQLite"
+            f"SHA-256: {tbl.data_sha256[:12]}  |  Blank ≠ 0 enforced  |  Initial snapshot locked in SQLite (rev 1)"
         )
 
     def _on_sheet_mutated(self, _reason: str) -> None:
@@ -351,7 +608,7 @@ class MainWindow(QMainWindow):
         self._save_timer.start()
 
     def _flush_active_table(self) -> None:
-        if self._active_table is None:
+        if self._active_table is None or self._sheet_table_id != self._active_table.table_id:
             return
         if self._save_timer.isActive():
             self._save_timer.stop()
@@ -371,6 +628,21 @@ class MainWindow(QMainWindow):
                 self.results_view.show_result(latest)
 
     # ── Actions ───────────────────────────────────────────────────────────
+    def _paste_to_sheet(self, with_headers: bool = False) -> None:
+        if not self._active_table:
+            return
+        self.workspace_tabs.setCurrentIndex(0)
+        self.sheet_view.paste_from_clipboard(with_headers=with_headers)
+
+    def _promote_row1_headers(self) -> None:
+        if not self._active_table:
+            return
+        self.sheet_model.promote_first_row_to_headers()
+        self.sheet_view.horizontalHeader().updateGeometry()
+        self.sheet_view.horizontalHeader().viewport().update()
+        self.header_hint_bar.setVisible(False)
+        self._flush_active_table()
+
     def _new_table(self) -> None:
         self._flush_active_table()
         dlg = NewTableDialog(self)
@@ -494,6 +766,7 @@ class MainWindow(QMainWindow):
             runtime=self.runtime,
             scope_label=f"Selection R{min_r+1}:R{max_r+1}, C{min_c+1}:C{max_c+1}{attach_note}",
             selection_bounds=(min_r, max_r, min_c, max_c),
+            table_type=self._active_table.table_type,
             parent=self,
         )
         if dlg.exec():
@@ -516,6 +789,7 @@ class MainWindow(QMainWindow):
             structured_cols=scols,
             structured_rows=srows,
             runtime=self.runtime,
+            table_type=self._active_table.table_type,
             parent=self,
         )
         if dlg.exec():
@@ -523,6 +797,67 @@ class MainWindow(QMainWindow):
             if spec is not None:
                 saved = self.db.save_analysis_spec(spec)
                 self._execute_and_show(saved)
+
+    def _summarize_by_biological_unit(
+        self,
+        scols: list[ColumnMeta],
+        srows: list[list[Any]],
+        spec: AnalysisSpec,
+    ) -> tuple[list[ColumnMeta], list[list[Any]], dict[str, Any] | None]:
+        """Explicitly collapse nested observations to 1 arithmetic mean per (subject, group/factor)."""
+        opts = spec.options or {}
+        if not opts.get("summarize_by_subject_mean"):
+            return scols, srows, None
+        subj_col = str(opts.get("summary_subject_col") or spec.role_mapping.get("subject_col") or "")
+        col_idx = {c.name: i for i, c in enumerate(scols)}
+        if not subj_col or subj_col not in col_idx:
+            return scols, srows, None
+
+        key_names = [subj_col]
+        for rk in ("group_col", "factor_a_col", "factor_b_col"):
+            cn = spec.role_mapping.get(rk)
+            if cn and cn in col_idx and cn not in key_names:
+                key_names.append(cn)
+        val_names = [c.name for c in scols if c.role == ColumnRole.VALUE and c.name != subj_col]
+        if not val_names:
+            return scols, srows, None
+
+        buckets: dict[tuple[Any, ...], dict[str, list[float]]] = {}
+        key_order: list[tuple[Any, ...]] = []
+        for r in srows:
+            kv = tuple(r[col_idx[k]] if col_idx[k] < len(r) else None for k in key_names)
+            if kv[0] is None or str(kv[0]).strip() == "":
+                continue
+            if kv not in buckets:
+                buckets[kv] = {vn: [] for vn in val_names}
+                key_order.append(kv)
+            for vn in val_names:
+                v = r[col_idx[vn]] if col_idx[vn] < len(r) else None
+                if isinstance(v, (int, float)):
+                    buckets[kv][vn].append(float(v))
+
+        out_cols = [ColumnMeta.from_dict(scols[col_idx[k]].to_dict()) for k in key_names] + [
+            ColumnMeta.from_dict(scols[col_idx[v]].to_dict()) for v in val_names
+        ]
+        out_rows: list[list[Any]] = []
+        for kv in key_order:
+            rec = list(kv)
+            for vn in val_names:
+                arr = buckets[kv][vn]
+                rec.append(sum(arr) / len(arr) if arr else None)
+            out_rows.append(rec)
+
+        n_units = len({str(kv[0]) for kv in key_order})
+        warn = {
+            "code": "BIOLOGICAL_UNIT_MEAN_SUMMARY",
+            "severity": "info",
+            "message": (
+                f"Explicit biological-unit mean summary applied before testing: "
+                f"{len(srows)} observations collapsed to {len(out_rows)} mean value(s) "
+                f"across {n_units} biological unit(s) ({', '.join(key_names)})."
+            ),
+        }
+        return out_cols, out_rows, warn
 
     def _execute_and_show(self, spec: AnalysisSpec) -> None:
         tbl = self.db.get_table(spec.table_id)
@@ -552,11 +887,19 @@ class MainWindow(QMainWindow):
             run_tbl = TableData(tbl.table_id, tbl.project_id, tbl.name, tbl.table_type, tbl.columns, masked_rows)
             input_sha = canonical_table_sha256(tbl.columns, masked_rows) if excl_set else tbl.data_sha256
         scols, srows = spreadsheet_to_structured(run_tbl, drop_missing_values=False)
+        scols, srows, bio_warn = self._summarize_by_biological_unit(scols, srows, spec)
         eng = get_engine(spec.method_id, spec.engine_id)
         if eng.runtime == "python":
             res = run_python_analysis(spec, scols, srows, tbl.revision, input_sha)
         else:
             res = run_r_analysis(spec, scols, srows, tbl.revision, input_sha, self.runtime.rscript_exe)
+        if bio_warn is not None:
+            res.warnings.insert(0, bio_warn)
+            res.provenance["biological_unit_summary"] = True
+            res.provenance["summary_subject_col"] = spec.options.get("summary_subject_col")
+            if bio_warn["message"] not in res.methods_text_en:
+                res.methods_text_en += f" {bio_warn['message']}"
+                res.methods_text_ru += f" {bio_warn['message']}"
         if excl_set:
             res.warnings.insert(0, {
                 "code": "PRISM_EXCLUDED_MASKED",
@@ -571,6 +914,7 @@ class MainWindow(QMainWindow):
         self.db.record_analysis_run(res, table_sha_at_run=tbl.data_sha256)
         self._active_analysis_id = spec.analysis_id
         self._refresh_tree()
+        self._highlight_tree_item("analysis", spec.analysis_id)
         self.results_view.show_result(res)
         self.workspace_tabs.setCurrentIndex(2)
 
@@ -578,7 +922,65 @@ class MainWindow(QMainWindow):
         self._active_analysis_id = analysis_id
         res = self.db.get_latest_run(analysis_id)
         self.results_view.show_result(res)
+        self._highlight_tree_item("analysis", analysis_id)
         self.workspace_tabs.setCurrentIndex(2)
+
+    def _plot_analysis_in_graph(self, analysis_id: str) -> None:
+        spec, is_stale, _rid = self.db.get_analysis_spec(analysis_id)
+        res = self.db.get_latest_run(analysis_id)
+        tbl = self.db.get_table(spec.table_id)
+        self._sync_sheet_to_table(tbl)
+        self._active_table = tbl
+        self._active_analysis_id = analysis_id
+        scols, srows = spreadsheet_to_structured(tbl)
+        gtype = infer_default_plot_type(tbl.table_type, scols, srows, linked_result=res)
+        style_opts = dict(self._table_graph_state.get(tbl.table_id, ("", {}))[1])
+        if res and res.method_id == "nonlinear_regression":
+            mname = str(res.metrics.get("model", "")).lower()
+            if "exp" in mname:
+                style_opts["fit_mode"] = "exp_decay"
+            elif "linear" in mname:
+                style_opts["fit_mode"] = "linear"
+            else:
+                style_opts["fit_mode"] = "ll4"
+        elif res and res.method_id == "dose_response":
+            style_opts["fit_mode"] = "ll4"
+        if extract_stat_brackets(res):
+            style_opts["show_brackets"] = True
+        has_err = bool(res and res.status != "ok")
+
+        # Update existing linked graph or create one
+        existing = [g for g in self.db.list_graphs(self.project_id) if g.analysis_id == analysis_id]
+        gp = existing[-1] if existing else GraphSpec(
+            graph_id="",
+            project_id=self.project_id,
+            table_id=tbl.table_id,
+            analysis_id=analysis_id,
+            name=f"Fig — {spec.name}",
+            graph_type=gtype,
+            options=style_opts,
+            is_stale=is_stale,
+        )
+        gp.graph_type = gtype
+        gp.options = style_opts
+        gp.is_stale = is_stale
+        saved_gp = self.db.save_graph(gp)
+        self._active_graph_id = saved_gp.graph_id
+        self._table_graph_state[tbl.table_id] = (gtype, dict(style_opts))
+        self.graph_view.set_data(
+            saved_gp.name,
+            scols,
+            srows,
+            is_stale=is_stale,
+            has_error=has_err,
+            preferred_type=gtype,
+            linked_result=res,
+            style_options=style_opts,
+            available_results=self._verified_results_for_table(tbl.table_id),
+        )
+        self._refresh_tree()
+        self._highlight_tree_item("graph", saved_gp.graph_id)
+        self.workspace_tabs.setCurrentIndex(3)
 
     def _rerun_analysis(self, analysis_id: str) -> None:
         self._flush_active_table()
@@ -599,37 +1001,58 @@ class MainWindow(QMainWindow):
         self._flush_active_table()
         if not self._active_table:
             return
-        scols, srows = spreadsheet_to_structured(self._active_table)
-        rep = detect_pseudoreplication(scols, srows)
-        gtype = "superplot" if rep.is_detected else "grouped_scatter"
-        is_stale = False
-        has_err = False
-        if self._active_analysis_id:
-            r = self.db.get_latest_run(self._active_analysis_id)
-            if r:
-                is_stale = r.is_stale
-                has_err = r.status != "ok"
+        tbl = self._active_table
+        scols, srows = spreadsheet_to_structured(tbl)
+        linked = self.db.get_latest_run(self._active_analysis_id) if self._active_analysis_id else None
+        if linked and linked.table_id != tbl.table_id:
+            linked = None
+        is_stale = bool(linked.is_stale) if linked else False
+        has_err = bool(linked and linked.status != "ok")
+
+        if tbl.table_id in self._table_graph_state:
+            gtype, style_opts = self._table_graph_state[tbl.table_id]
+        else:
+            gtype = infer_default_plot_type(tbl.table_type, scols, srows, linked_result=linked)
+            style_opts = {}
+
         gp = GraphSpec(
             graph_id="",
             project_id=self.project_id,
-            table_id=self._active_table.table_id,
-            analysis_id=self._active_analysis_id,
-            name=f"Fig — {self._active_table.name}",
+            table_id=tbl.table_id,
+            analysis_id=linked.analysis_id if linked else None,
+            name=f"Fig — {tbl.name}",
             graph_type=gtype,
+            options=dict(style_opts),
             is_stale=is_stale,
         )
-        self.db.save_graph(gp)
-        linked = self.db.get_latest_run(self._active_analysis_id) if self._active_analysis_id else None
-        self.graph_view.set_data(gp.name, scols, srows, is_stale=is_stale, has_error=has_err,
-                                 preferred_type=gtype, linked_result=linked)
+        saved_gp = self.db.save_graph(gp)
+        self._active_graph_id = saved_gp.graph_id
+        self._table_graph_state[tbl.table_id] = (gtype, dict(style_opts))
+        self.graph_view.set_data(
+            saved_gp.name,
+            scols,
+            srows,
+            is_stale=is_stale,
+            has_error=has_err,
+            preferred_type=gtype,
+            linked_result=linked,
+            style_options=style_opts,
+            available_results=self._verified_results_for_table(tbl.table_id),
+        )
         self._refresh_tree()
+        self._highlight_tree_item("graph", saved_gp.graph_id)
         self.workspace_tabs.setCurrentIndex(3)
 
     def _open_graph(self, graph_id: str) -> None:
-        gp = next((g for g in self.db.list_graphs(self.project_id) if g.graph_id == graph_id), None)
-        if not gp:
+        try:
+            gp = self.db.get_graph(graph_id)
+        except KeyError:
             return
         tbl = self.db.get_table(gp.table_id)
+        self._sync_sheet_to_table(tbl)
+        self._active_table = tbl
+        self._active_graph_id = gp.graph_id
+        self._table_graph_state[tbl.table_id] = (gp.graph_type, dict(gp.options or {}))
         scols, srows = spreadsheet_to_structured(tbl)
         has_err = False
         linked = None
@@ -637,9 +1060,45 @@ class MainWindow(QMainWindow):
             linked = self.db.get_latest_run(gp.analysis_id)
             if linked and linked.status != "ok":
                 has_err = True
-        self.graph_view.set_data(gp.name, scols, srows, is_stale=gp.is_stale, has_error=has_err,
-                                 preferred_type=gp.graph_type, linked_result=linked)
+        self.graph_view.set_data(
+            gp.name,
+            scols,
+            srows,
+            is_stale=gp.is_stale,
+            has_error=has_err,
+            preferred_type=gp.graph_type,
+            linked_result=linked,
+            style_options=dict(gp.options or {}),
+            available_results=self._verified_results_for_table(tbl.table_id),
+        )
+        self._update_header_status(tbl)
+        self._highlight_tree_item("graph", gp.graph_id)
         self.workspace_tabs.setCurrentIndex(3)
+
+    def _open_analyze_from_graph(self) -> None:
+        self._flush_active_table()
+        if not self._active_table:
+            return
+        tbl = self._active_table
+        scols, srows = spreadsheet_to_structured(tbl, drop_missing_values=False)
+        dlg = AnalyzeDialog(
+            project_id=self.project_id,
+            table_id=tbl.table_id,
+            table_name=tbl.name,
+            structured_cols=scols,
+            structured_rows=srows,
+            runtime=self.runtime,
+            table_type=tbl.table_type,
+            parent=self,
+        )
+        if dlg.exec():
+            spec = dlg.get_spec()
+            if spec is not None:
+                saved = self.db.save_analysis_spec(spec)
+                self._execute_and_show(saved)
+                res = self.db.get_latest_run(saved.analysis_id)
+                if res is not None and res.status == "ok":
+                    self._plot_analysis_in_graph(saved.analysis_id)
 
     def _export_analysis_bundle(self, analysis_id: str) -> None:
         self._flush_active_table()
@@ -650,7 +1109,6 @@ class MainWindow(QMainWindow):
             return
         spec, _, _ = self.db.get_analysis_spec(analysis_id)
         tbl = self.db.get_table(spec.table_id)
-        # Reconstruct the EXACT masked/sliced table used at run time (P1-11 fix)
         excl_set = {(int(r), int(c)) for r, c in tbl.excluded_cells}
         bounds = (res.provenance or {}).get("selection_bounds") or (spec.options or {}).get("selection_bounds")
         if bounds and len(bounds) == 4:
@@ -681,6 +1139,7 @@ class MainWindow(QMainWindow):
             return
         run_tbl = TableData(tbl.table_id, tbl.project_id, tbl.name, tbl.table_type, run_cols, run_rows)
         scols, srows = spreadsheet_to_structured(run_tbl, drop_missing_values=False)
+        scols, srows, _bio_warn = self._summarize_by_biological_unit(scols, srows, spec)
         path, _ = QFileDialog.getSaveFileName(self, "Export reproducible ZIP bundle", f"{spec.name}.zip", "ZIP archive (*.zip)")
         if not path:
             return

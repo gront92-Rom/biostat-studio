@@ -15,7 +15,7 @@ from typing import Any
 
 from openpyxl import Workbook, load_workbook
 
-from biostat_studio.core.models import ColumnMeta, ColumnRole
+from biostat_studio.core.models import ColumnMeta, ColumnRole, TableType
 
 MISSING_TOKENS = frozenset(
     {"", "-", "–", "—", "na", "n/a", "nan", "null", "none", "nd", "n.d.", "#n/a", "#value!", "#div/0!"}
@@ -96,7 +96,7 @@ def detect_decimal_comma_tokens(text: str) -> int:
 
 
 def looks_like_header_row(matrix: list[list[Any]]) -> bool:
-    """Return True if row 0 is predominantly text labels and row 1+ has numbers."""
+    """Return True if row 0 is predominantly text labels and row 1+ transitions to numbers."""
     if len(matrix) < 2:
         return False
     r0 = [v for v in matrix[0] if v is not None]
@@ -105,7 +105,17 @@ def looks_like_header_row(matrix: list[list[Any]]) -> bool:
         return False
     r0_str = sum(1 for v in r0 if isinstance(v, str))
     r1_num = sum(1 for v in r1 if isinstance(v, (int, float)))
-    return (r0_str / len(r0) >= 0.7) and (r1_num >= 1)
+    if (r0_str / len(r0) < 0.7) or (r1_num < 1):
+        return False
+    # Require at least one column transitioning from string header -> numeric data
+    # so long-format tables (e.g. ["P1","Reservoir","Roof",24.5]) are not misflagged.
+    width = min(len(matrix[0]), len(matrix[1]))
+    transitions = sum(
+        1
+        for c in range(width)
+        if isinstance(matrix[0][c], str) and isinstance(matrix[1][c], (int, float))
+    )
+    return transitions >= 1
 
 
 def parse_clipboard_tsv(text: str, decimal_separator: str = ".") -> list[list[Any]]:
@@ -159,6 +169,86 @@ def _build_columns(headers: list[Any]) -> list[ColumnMeta]:
     return cols
 
 
+def infer_column_roles(
+    headers: list[str],
+    rows: list[list[Any]],
+    table_type: TableType | None = None,
+    prev_cols: list[ColumnMeta] | None = None,
+) -> list[ColumnRole]:
+    """Infer sensible roles for pasted/imported columns while keeping numeric data as VALUE."""
+    subj_kw = ("animal", "mouse", "mice", "rat", "donor", "patient", "heart", "subject", "subj")
+    subunit_kw = ("cell", "roi", "fov", "fiber", "slice", "myocyte", "subunit")
+    label_exact = frozenset({"rowtitle", "row_id", "label", "sample", "id", "name"})
+    x_kw = ("time", "dose", "conc", "log10", "log_", "sec", "min", "ms", "hz", "day", "week", "age")
+    y_kw = (
+        "fov", "cell", "roi", "resp", "value", "strain", "amp", "fret", "ratio",
+        "sparks", "density", "trace", "ctrl", "control", "treat", "drug", "wt", "ko", "iso",
+    )
+
+    roles: list[ColumnRole] = []
+    group_assigned = False
+    numeric_col_count = 0
+    for j in range(len(headers)):
+        jvals = [r[j] for r in rows if j < len(r) and r[j] is not None]
+        if not jvals:
+            continue
+        jn_str = sum(1 for v in jvals if isinstance(v, str))
+        jn_num = sum(1 for v in jvals if isinstance(v, (int, float)))
+        if jn_num >= jn_str and jn_num > 0:
+            numeric_col_count += 1
+
+    for i, raw_h in enumerate(headers):
+        h = str(raw_h or "").strip().lower()
+        vals = [r[i] for r in rows if i < len(r) and r[i] is not None]
+        if not vals:
+            if prev_cols and i < len(prev_cols):
+                roles.append(prev_cols[i].role)
+            elif i == 0 and table_type == TableType.XY:
+                roles.append(ColumnRole.TIME_OR_DOSE)
+            else:
+                roles.append(ColumnRole.VALUE)
+            continue
+
+        n_str = sum(1 for v in vals if isinstance(v, str))
+        n_num = sum(1 for v in vals if isinstance(v, (int, float)))
+        if n_str > n_num:
+            str_vals = [str(v).strip().lower() for v in vals if isinstance(v, str) and str(v).strip()]
+            if any(k in h for k in subj_kw):
+                roles.append(ColumnRole.SUBJECT)
+            elif any(k in h for k in subunit_kw):
+                roles.append(ColumnRole.SUBUNIT)
+            elif i == 0 and str_vals and all(s.startswith(("fov", "cell", "roi")) for s in str_vals):
+                roles.append(ColumnRole.SUBUNIT)
+            elif i == 0 and str_vals and all(s.startswith(("patient", "donor", "mouse", "animal")) for s in str_vals):
+                roles.append(ColumnRole.SUBJECT)
+            elif (
+                h in label_exact
+                or (
+                    i == 0
+                    and h in ("", "col_1", "row_label")
+                    and numeric_col_count >= 1
+                    and len({str(v) for v in vals}) == len(vals)
+                )
+                or (len({str(v) for v in vals}) == len(vals) and len(vals) >= 3 and numeric_col_count >= 2)
+                or (len({str(v) for v in vals}) == len(vals) and len(vals) >= 4)
+            ):
+                roles.append(ColumnRole.LABEL)
+            else:
+                if not group_assigned:
+                    roles.append(ColumnRole.GROUP)
+                    group_assigned = True
+                else:
+                    roles.append(ColumnRole.FACTOR)
+        else:
+            if any(k in h for k in ("offset", "exposure")):
+                roles.append(ColumnRole.OFFSET)
+            elif i == 0 and not any(k in h for k in y_kw) and (any(k in h for k in x_kw) or table_type == TableType.XY):
+                roles.append(ColumnRole.TIME_OR_DOSE)
+            else:
+                roles.append(ColumnRole.VALUE)
+    return roles
+
+
 def import_tabular_file(
     path: str | Path,
     has_header: bool = True,
@@ -190,6 +280,9 @@ def import_tabular_file(
             [parse_cell_value(r[c], decimal_separator) if c < len(r) else None for c in range(n_cols)]
             for r in body
         ]
+        if has_header and rows:
+            for col_meta, role in zip(columns, infer_column_roles([c.name for c in columns], rows)):
+                col_meta.role = role
         return columns, rows
 
     if ext in (".csv", ".tsv", ".txt"):
@@ -218,6 +311,9 @@ def import_tabular_file(
             [parse_cell_value(r[c], decimal_separator) if c < len(r) else None for c in range(n_cols)]
             for r in body
         ]
+        if has_header and rows:
+            for col_meta, role in zip(columns, infer_column_roles([c.name for c in columns], rows)):
+                col_meta.role = role
         return columns, rows
 
     raise ValueError(f"Unsupported tabular format: {ext}. Expected CSV, TSV, TXT, or XLSX.")
