@@ -1,7 +1,7 @@
 """Multi-panel publication Figure Layout composer (A, B, C, D).
 
-Uses the dedicated `compact_85mm` typographic preset per panel and refuses
-publication export if any active panel is stale, errored, or structurally blocked.
+Delegates all rendering and publication export to headless `plot_engine.py`
+and supports persisting/reloading `LayoutSpec` objects shared with AI agents.
 """
 
 from __future__ import annotations
@@ -11,77 +11,256 @@ from typing import Any
 
 import matplotlib
 matplotlib.use("QtAgg")
-import matplotlib as mpl
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
-from biostat_studio.ui.plot_engine import JOURNAL_RC, PlotReport, render_plot_to_axes
+from biostat_studio.core.models import ExportBlockedError, LayoutSpec
+from biostat_studio.ui.physical_canvas import FixedPhysicalSizeCanvas, PhysicalPageStage
+from biostat_studio.ui.plot_engine import (
+    LAYOUT_TEMPLATES,
+    PRESET_ITEMS,
+    PlotReport,
+    audit_layout_quality,
+    build_layout_caption,
+    export_layout_figure,
+    layout_dimensions_mm,
+    render_layout_figure,
+    resolve_layout_template,
+)
 
 
 class LayoutView(QWidget):
+    layoutSaveRequested = Signal(str, object, list)  # layout_id, (nrows, ncols), panel_ids
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._sources: list[dict[str, Any]] = []
         self._combos: list[QComboBox] = []
+        self._panel_lbls: list[QLabel] = []
         self._panel_reports: list[tuple[str, PlotReport]] = []
+        self._last_blocking: list[str] = []
+        self._active_layout_id: str = ""
+        self._suppress_emit = False
 
         root = QVBoxLayout(self)
         top = QHBoxLayout()
-        top.addWidget(QLabel("Grid:"))
+        top.addWidget(QLabel("Saved:"))
+        self.layout_combo = QComboBox()
+        self.layout_combo.setMinimumWidth(135)
+        self.layout_combo.addItem("(unsaved)", "")
+        self.layout_combo.currentIndexChanged.connect(self._on_saved_layout_selected)
+        top.addWidget(self.layout_combo)
+
+        self.btn_save_layout = QPushButton("Save layout")
+        self.btn_save_layout.setToolTip("Save current multi-panel layout to SQLite (shared with CLI/MCP agents)")
+        self.btn_save_layout.clicked.connect(self._emit_save_layout)
+        top.addWidget(self.btn_save_layout)
+
+        top.addWidget(QLabel("Template:"))
         self.grid_combo = QComboBox()
-        self.grid_combo.addItem("2 × 2 (Panels A–D, 175 mm)", (2, 2))
-        self.grid_combo.addItem("1 × 2 (Panels A–B, 175 mm)", (1, 2))
-        self.grid_combo.addItem("2 × 1 (Panels A–B, 85 mm)", (2, 1))
-        self.grid_combo.currentIndexChanged.connect(self.render)
+        for t_key, t_meta in LAYOUT_TEMPLATES.items():
+            self.grid_combo.addItem(t_meta["label"], t_meta["grid"])
+            self.grid_combo.setItemData(self.grid_combo.count() - 1, t_key, role=0x0101)
+        self.grid_combo.currentIndexChanged.connect(self._on_template_changed)
         top.addWidget(self.grid_combo)
 
-        self.status_lbl = QLabel("Assign panels A–D from project tables/graphs")
-        self.status_lbl.setStyleSheet("color: #4b5d70; font-size: 12px;")
-        top.addWidget(self.status_lbl, 1)
+        self.style_preset_combo = QComboBox()
+        self.style_preset_combo.setToolTip("Apply uniform journal/presentation preset across all panels")
+        self.style_preset_combo.addItem("Compact 85 mm (default)", "")
+        self.style_preset_combo.addItem("Keep each panel's preset", "keep_panel")
+        for lbl, key in PRESET_ITEMS:
+            if key != "compact_85mm":
+                self.style_preset_combo.addItem(lbl, key)
+        self.style_preset_combo.currentIndexChanged.connect(self.render)
+        top.addWidget(self.style_preset_combo)
 
-        self.btn_svg = QPushButton("Export Layout SVG")
-        self.btn_pdf = QPushButton("Export Layout PDF")
-        self.btn_png = QPushButton("Export Layout PNG (600 dpi)")
-        self.btn_tiff = QPushButton("Export Layout TIFF (300 dpi)")
+        self.case_combo = QComboBox()
+        self.case_combo.setToolTip("Panel label style: A–F (AHA/JCB/Cell) or a–f (Nature/NCB)")
+        self.case_combo.addItem("Auto", "auto")
+        self.case_combo.addItem("A, B, C", "upper")
+        self.case_combo.addItem("a, b, c (Nature)", "lower")
+        self.case_combo.currentIndexChanged.connect(self.render)
+        top.addWidget(self.case_combo)
+
+        self.hide_titles_chk = QCheckBox("No panel titles")
+        self.hide_titles_chk.setToolTip("Hide redundant inner subplot titles for clean journal figures")
+        self.hide_titles_chk.stateChanged.connect(self.render)
+        top.addWidget(self.hide_titles_chk)
+
+        self.dpi_combo = QComboBox()
+        self.dpi_combo.addItem("Auto DPI", None)
+        self.dpi_combo.addItem("300 dpi", 300)
+        self.dpi_combo.addItem("450 dpi", 450)
+        self.dpi_combo.addItem("600 dpi", 600)
+        top.addWidget(self.dpi_combo)
+
+        self.btn_audit = QPushButton("QC Audit")
+        self.btn_audit.clicked.connect(self.open_qc_audit_dialog)
+        self.btn_svg = QPushButton("Export SVG")
+        self.btn_pdf = QPushButton("Export PDF")
+        self.btn_eps = QPushButton("EPS")
+        self.btn_png = QPushButton("Export PNG (600 dpi)")
+        self.btn_tiff = QPushButton("Export TIFF (300 dpi)")
         self.btn_svg.clicked.connect(lambda: self.export_layout("svg"))
         self.btn_pdf.clicked.connect(lambda: self.export_layout("pdf"))
+        self.btn_eps.clicked.connect(lambda: self.export_layout("eps"))
         self.btn_png.clicked.connect(lambda: self.export_layout("png"))
         self.btn_tiff.clicked.connect(lambda: self.export_layout("tiff"))
+        top.addWidget(self.btn_audit)
         top.addWidget(self.btn_svg)
         top.addWidget(self.btn_pdf)
+        top.addWidget(self.btn_eps)
         top.addWidget(self.btn_png)
         top.addWidget(self.btn_tiff)
         root.addLayout(top)
 
+        self.status_lbl = QLabel("Assign panels A–F from project tables/graphs")
+        self.status_lbl.setStyleSheet("color: #4b5d70; font-size: 12px;")
+        root.addWidget(self.status_lbl)
+
         pick_row = QHBoxLayout()
-        for letter in ("A", "B", "C", "D"):
-            pick_row.addWidget(QLabel(f"<b>{letter}:</b>"))
+        for letter in ("A", "B", "C", "D", "E", "F"):
+            lbl = QLabel(f"<b>{letter}:</b>")
             cb = QComboBox()
-            cb.setMinimumWidth(140)
+            cb.setMinimumWidth(115)
             cb.currentIndexChanged.connect(self.render)
+            pick_row.addWidget(lbl)
             pick_row.addWidget(cb, 1)
+            self._panel_lbls.append(lbl)
             self._combos.append(cb)
         root.addLayout(pick_row)
+        self._sync_panel_picker_visibility()
 
-        self.fig = Figure(figsize=(175.0 / 25.4, 130.0 / 25.4), dpi=105, facecolor="#ffffff", layout="constrained")
-        self.canvas = FigureCanvasQTAgg(self.fig)
-        root.addWidget(self.canvas, 1)
+        self.fig = Figure(figsize=(175.0 / 25.4, 132.0 / 25.4), dpi=105, facecolor="#ffffff", layout="constrained")
+        self.canvas = FixedPhysicalSizeCanvas(self.fig, 175.0, 132.0)
+        self.page_stage = PhysicalPageStage(self.canvas)
+        root.addWidget(self.page_stage, 1)
+
+        cap_row = QHBoxLayout()
+        self.caption_box = QPlainTextEdit()
+        self.caption_box.setReadOnly(True)
+        self.caption_box.setMaximumHeight(58)
+        self.caption_box.setPlaceholderText("Auto-generated composite multi-panel figure caption")
+        self.btn_copy_caption = QPushButton("Copy caption")
+        self.btn_copy_caption.setFixedHeight(28)
+        self.btn_copy_caption.clicked.connect(lambda: QApplication.clipboard().setText(self.caption_box.toPlainText()))
+        cap_row.addWidget(self.caption_box, 1)
+        cap_row.addWidget(self.btn_copy_caption, 0, Qt.AlignTop)
+        root.addLayout(cap_row)
+
+        self._saved_layouts: dict[str, LayoutSpec] = {}
+
+    def current_template_key(self) -> str:
+        t_key = str(self.grid_combo.itemData(self.grid_combo.currentIndex(), role=0x0101) or "")
+        return t_key or "grid_2x2"
+
+    def current_layout_options(self) -> dict[str, Any]:
+        return {
+            "template": self.current_template_key(),
+            "style_preset": str(self.style_preset_combo.currentData() or ""),
+            "panel_case": self.current_panel_case(),
+            "hide_panel_titles": self.hide_titles_chk.isChecked(),
+        }
+
+    def _sync_panel_picker_visibility(self) -> None:
+        _tk, meta = resolve_layout_template(self.grid_combo.currentData() or (2, 2), {"template": self.current_template_key()})
+        n_p = int(meta["n_panels"])
+        for i, (lbl, cb) in enumerate(zip(self._panel_lbls, self._combos)):
+            vis = i < n_p
+            lbl.setVisible(vis)
+            cb.setVisible(vis)
+
+    def _on_template_changed(self, *_args: Any) -> None:
+        self._sync_panel_picker_visibility()
+        self.render()
 
     def _layout_size_mm(self) -> tuple[float, float]:
+        return layout_dimensions_mm(self.grid_combo.currentData(), layout_options=self.current_layout_options())
+
+    def set_saved_layouts(self, layouts: list[LayoutSpec], *, select_id: str = "") -> None:
+        self._saved_layouts = {lay.layout_id: lay for lay in layouts}
+        prev = select_id or self._active_layout_id or str(self.layout_combo.currentData() or "")
+        self.layout_combo.blockSignals(True)
+        self.layout_combo.clear()
+        self.layout_combo.addItem("(unsaved)", "")
+        for lay in layouts:
+            flag = " [STALE]" if lay.is_stale else ""
+            self.layout_combo.addItem(f"{lay.name} (r{lay.revision}){flag}", lay.layout_id)
+        idx = self.layout_combo.findData(prev)
+        self.layout_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.layout_combo.blockSignals(False)
+
+    def load_layout_spec(self, spec: LayoutSpec) -> None:
+        self._active_layout_id = spec.layout_id
+        self._suppress_emit = True
+        try:
+            idx_l = self.layout_combo.findData(spec.layout_id)
+            if idx_l >= 0:
+                self.layout_combo.blockSignals(True)
+                self.layout_combo.setCurrentIndex(idx_l)
+                self.layout_combo.blockSignals(False)
+            opts = dict(spec.options or {})
+            t_req = str(opts.get("template", "") or "")
+            idx_g = -1
+            if t_req:
+                for i in range(self.grid_combo.count()):
+                    if self.grid_combo.itemData(i, role=0x0101) == t_req:
+                        idx_g = i
+                        break
+            if idx_g < 0:
+                idx_g = self.grid_combo.findData(tuple(spec.grid))
+            if idx_g >= 0:
+                self.grid_combo.blockSignals(True)
+                self.grid_combo.setCurrentIndex(idx_g)
+                self.grid_combo.blockSignals(False)
+            self._sync_panel_picker_visibility()
+            idx_sp = self.style_preset_combo.findData(str(opts.get("style_preset", "") or ""))
+            self.style_preset_combo.blockSignals(True)
+            self.style_preset_combo.setCurrentIndex(idx_sp if idx_sp >= 0 else 0)
+            self.style_preset_combo.blockSignals(False)
+            idx_cs = self.case_combo.findData(str(opts.get("panel_case", "auto") or "auto"))
+            self.case_combo.blockSignals(True)
+            self.case_combo.setCurrentIndex(idx_cs if idx_cs >= 0 else 0)
+            self.case_combo.blockSignals(False)
+            self.hide_titles_chk.blockSignals(True)
+            self.hide_titles_chk.setChecked(bool(opts.get("hide_panel_titles", False)))
+            self.hide_titles_chk.blockSignals(False)
+            for i, cb in enumerate(self._combos):
+                pid = spec.panel_ids[i] if i < len(spec.panel_ids) else ""
+                cb.blockSignals(True)
+                pidx = cb.findData(pid)
+                cb.setCurrentIndex(pidx if pidx >= 0 else 0)
+                cb.blockSignals(False)
+        finally:
+            self._suppress_emit = False
+        self.render()
+
+    def _on_saved_layout_selected(self) -> None:
+        lid = str(self.layout_combo.currentData() or "")
+        self._active_layout_id = lid
+        if lid and lid in self._saved_layouts:
+            self.load_layout_spec(self._saved_layouts[lid])
+
+    def _emit_save_layout(self) -> None:
         nrows, ncols = self.grid_combo.currentData()
-        width_mm = 175.0 if ncols == 2 else 85.0
-        height_mm = 132.0 if nrows == 2 else 68.0
-        return width_mm, height_mm
+        _tk, meta = resolve_layout_template((int(nrows), int(ncols)), self.current_layout_options())
+        count = int(meta["n_panels"])
+        panel_ids = [str(self._combos[i].currentData() or "") for i in range(min(count, len(self._combos)))]
+        self.layoutSaveRequested.emit(self._active_layout_id, (int(nrows), int(ncols)), panel_ids)
 
     def set_sources(self, sources: list[dict[str, Any]]) -> None:
         self._sources = sources
@@ -104,10 +283,11 @@ class LayoutView(QWidget):
 
     def _active_panels(self) -> list[dict[str, Any] | None]:
         nrows, ncols = self.grid_combo.currentData()
-        count = nrows * ncols
+        _tk, meta = resolve_layout_template((int(nrows), int(ncols)), self.current_layout_options())
+        count = int(meta["n_panels"])
         by_id = {s["id"]: s for s in self._sources}
         out: list[dict[str, Any] | None] = []
-        for i in range(count):
+        for i in range(min(count, len(self._combos))):
             sid = self._combos[i].currentData()
             out.append(by_id.get(sid) if sid else None)
         return out
@@ -126,56 +306,55 @@ class LayoutView(QWidget):
                 issues.append(f"Panel {label}: {bi}")
         return issues
 
-    def _render_into_figure(self, fig: Figure) -> tuple[list[dict[str, Any] | None], list[tuple[str, PlotReport]]]:
-        fig.clear()
-        nrows, ncols = self.grid_combo.currentData()
-        panels = self._active_panels()
-        letters = ("A", "B", "C", "D")
-        reports: list[tuple[str, PlotReport]] = []
-        for i, src in enumerate(panels):
-            ax = fig.add_subplot(nrows, ncols, i + 1)
-            ax.text(
-                -0.14,
-                1.08,
-                letters[i],
-                transform=ax.transAxes,
-                fontsize=8.0,
-                fontweight="bold",
-                color="#111827",
-                va="bottom",
-                ha="left",
-            )
-            if src is None:
-                ax.axis("off")
-                ax.text(0.5, 0.5, f"Panel {letters[i]} (empty)", ha="center", va="center", color="#94a3b8", fontsize=8.0)
-            else:
-                merged_style = dict(src.get("style") or {})
-                merged_style["preset"] = "compact_85mm"
-                merged_style["compact"] = True
-                merged_style.pop("proofing", None)
-                rep = render_plot_to_axes(
-                    ax,
-                    src["title"],
-                    src["cols"],
-                    src["rows"],
-                    src.get("ptype", "grouped_scatter"),
-                    style=merged_style,
-                    verified_fit=src.get("verified_fit"),
-                    stat_brackets=src.get("stat_brackets"),
-                )
-                reports.append((letters[i], rep))
-        return panels, reports
+    def current_panel_case(self) -> str:
+        return str(self.case_combo.currentData() or "auto")
+
+    def run_qc_audit(self) -> dict[str, Any]:
+        return audit_layout_quality(
+            self.grid_combo.currentData(),
+            self._active_panels(),
+            panel_case=self.current_panel_case(),
+            layout_options=self.current_layout_options(),
+        )
+
+    def open_qc_audit_dialog(self) -> None:
+        audit = self.run_qc_audit()
+        lines = [
+            f"Overall: {audit['overall_status'].upper()}  ·  Layout ({audit['width_mm']:.0f} × {audit['height_mm']:.0f} mm)",
+            "",
+        ]
+        icon_map = {"pass": "PASS", "warning": "WARN", "fail": "FAIL"}
+        for chk in audit["checks"]:
+            lines.append(f"[{icon_map.get(chk['status'], chk['status'])}] {chk['label']}: {chk['detail']}")
+        QMessageBox.information(self, "Layout Figure Audit (S10.3)", "\n".join(lines))
 
     def render(self) -> None:
         w_mm, h_mm = self._layout_size_mm()
-        self.fig.set_size_inches(w_mm / 25.4, h_mm / 25.4, forward=False)
-        panels, reports = self._render_into_figure(self.fig)
+        self.canvas.set_physical_size_mm(w_mm, h_mm)
+        self.page_stage.relayout_canvas()
+        panels = self._active_panels()
+        lopts = self.current_layout_options()
+        reports, blocking, warnings = render_layout_figure(
+            self.fig,
+            self.grid_combo.currentData(),
+            panels,
+            panel_case=self.current_panel_case(),
+            layout_options=lopts,
+        )
         self._panel_reports = reports
+        self._last_blocking = blocking
+        self.caption_box.setPlainText(
+            build_layout_caption(
+                self.grid_combo.currentData(),
+                panels,
+                reports,
+                panel_case=self.current_panel_case(),
+                layout_options=lopts,
+            )
+        )
 
-        blocking = self._check_blocked()
-        warnings = [f"Panel {lbl}: {w}" for lbl, rep in reports for w in rep.warnings]
         has_any = any(p is not None for p in panels)
-        for b in (self.btn_svg, self.btn_pdf, self.btn_png, self.btn_tiff):
+        for b in (self.btn_svg, self.btn_pdf, self.btn_eps, self.btn_png, self.btn_tiff):
             b.setEnabled(not blocking and has_any)
         if blocking:
             first = blocking[0]
@@ -192,7 +371,7 @@ class LayoutView(QWidget):
             self.status_lbl.setStyleSheet("color: #7a4b0b; font-weight: 600; font-size: 12px;")
             self.status_lbl.setToolTip("\n".join(warnings))
         else:
-            self.status_lbl.setText("Combined publication layout ready (SVG / PDF / TIFF 300 dpi)")
+            self.status_lbl.setText("Combined publication layout ready (SVG / PDF / PNG / TIFF)")
             self.status_lbl.setStyleSheet("color: #1f7a68; font-weight: 500; font-size: 12px;")
             self.status_lbl.setToolTip("No blocking issues or warnings.")
         self.canvas.draw_idle()
@@ -212,23 +391,18 @@ class LayoutView(QWidget):
         else:
             target = Path(output_path)
 
-        w_mm, h_mm = self._layout_size_mm()
-        out_fig = Figure(figsize=(w_mm / 25.4, h_mm / 25.4), dpi=300, facecolor="#ffffff", layout="constrained")
-        _panels, out_reports = self._render_into_figure(out_fig)
-        out_blocking = [f"Panel {lbl}: {bi}" for lbl, rep in out_reports for bi in rep.blocking_issues]
-        if out_blocking:
-            if output_path is None:
-                QMessageBox.warning(self, "Layout export blocked", "\n".join(out_blocking))
-            return False
-
-        fmt_l = fmt.strip().lower()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        dpi = 600 if fmt_l == "png" else 300
-        with mpl.rc_context(JOURNAL_RC):
-            out_fig.savefig(
+        try:
+            export_layout_figure(
                 target,
-                format=fmt_l,
-                dpi=dpi if fmt_l in ("tiff", "png") else None,
-                facecolor="#ffffff",
+                fmt,
+                self.grid_combo.currentData(),
+                self._active_panels(),
+                dpi=self.dpi_combo.currentData(),
+                panel_case=self.current_panel_case(),
+                layout_options=self.current_layout_options(),
             )
+        except ExportBlockedError as exc:
+            if output_path is None:
+                QMessageBox.warning(self, "Layout export blocked", str(exc))
+            return False
         return True

@@ -16,12 +16,15 @@ from pathlib import Path
 from typing import Any
 
 from biostat_studio.core.models import (
+    AgentPermissions,
     AnalysisResult,
     AnalysisSpec,
     ColumnMeta,
     ExportBlockedError,
     GraphSpec,
     ImmutableSnapshotError,
+    LayoutSpec,
+    RevisionConflictError,
     TableData,
     TableType,
     ViewMode,
@@ -135,9 +138,59 @@ CREATE TABLE IF NOT EXISTS graphs (
     name          TEXT NOT NULL,
     graph_type    TEXT NOT NULL,
     options_json  TEXT NOT NULL,
+    revision      INTEGER NOT NULL DEFAULT 1,
     is_stale      INTEGER NOT NULL DEFAULT 0,
     created_utc   TEXT NOT NULL,
     updated_utc   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS layouts (
+    layout_id       TEXT PRIMARY KEY,
+    project_id      TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    name            TEXT NOT NULL,
+    grid_rows       INTEGER NOT NULL DEFAULT 2,
+    grid_cols       INTEGER NOT NULL DEFAULT 2,
+    panel_ids_json  TEXT NOT NULL DEFAULT '[]',
+    options_json    TEXT NOT NULL DEFAULT '{}',
+    revision        INTEGER NOT NULL DEFAULT 1,
+    is_stale        INTEGER NOT NULL DEFAULT 0,
+    created_utc     TEXT NOT NULL,
+    updated_utc     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_permissions (
+    id                        INTEGER PRIMARY KEY CHECK (id = 1),
+    read_datasets             INTEGER NOT NULL DEFAULT 1,
+    run_analysis              INTEGER NOT NULL DEFAULT 1,
+    edit_graphs               INTEGER NOT NULL DEFAULT 1,
+    export_figures            INTEGER NOT NULL DEFAULT 1,
+    modify_original_datasets  INTEGER NOT NULL DEFAULT 0,
+    updated_utc               TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_audit_log (
+    event_id      TEXT PRIMARY KEY,
+    timestamp_utc TEXT NOT NULL,
+    actor         TEXT NOT NULL,
+    client_name   TEXT NOT NULL DEFAULT '',
+    tool_name     TEXT NOT NULL,
+    project_id    TEXT NOT NULL DEFAULT '',
+    target_type   TEXT NOT NULL DEFAULT '',
+    target_id     TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL,
+    summary       TEXT NOT NULL DEFAULT '',
+    params_json   TEXT NOT NULL DEFAULT '{}',
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    duration_ms   REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE TABLE IF NOT EXISTS gui_navigation_requests (
+    req_id       TEXT PRIMARY KEY,
+    target_type  TEXT NOT NULL,
+    target_id    TEXT NOT NULL DEFAULT '',
+    requested_by TEXT NOT NULL DEFAULT 'mcp',
+    consumed     INTEGER NOT NULL DEFAULT 0,
+    created_utc  TEXT NOT NULL
 );
 """
 
@@ -152,15 +205,26 @@ class BioStatDatabase:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path))
+        self.conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA busy_timeout = 10000;")
         self.conn.executescript(SCHEMA_SQL)
-        # Non-destructive schema migrations (v0.3 excluded_json, v0.4 is_archived)
+        # Non-destructive schema migrations (v0.3 excluded_json, v0.4 is_archived, v0.6 graphs.revision)
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(tables)").fetchall()}
         if "excluded_json" not in cols:
             self.conn.execute("ALTER TABLE tables ADD COLUMN excluded_json TEXT NOT NULL DEFAULT '[]'")
         if "is_archived" not in cols:
             self.conn.execute("ALTER TABLE tables ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0")
+        gcols = {r["name"] for r in self.conn.execute("PRAGMA table_info(graphs)").fetchall()}
+        if "revision" not in gcols:
+            self.conn.execute("ALTER TABLE graphs ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+        # Seed default agent permissions row (modify_original_datasets strictly OFF by default)
+        self.conn.execute(
+            """INSERT OR IGNORE INTO agent_permissions
+               (id, read_datasets, run_analysis, edit_graphs, export_figures, modify_original_datasets, updated_utc)
+               VALUES (1, 1, 1, 1, 1, 0, ?)""",
+            (utc_now_iso(),),
+        )
         self.conn.commit()
 
     def close(self) -> None:
@@ -284,9 +348,14 @@ class BioStatDatabase:
         rows: list[list[Any]],
         reason: str = "cell_edit",
         excluded_cells: list[list[int]] | None = None,
+        expected_revision: int | None = None,
     ) -> TableData:
-        """Save a new table revision and mark ALL dependent analyses & graphs stale."""
+        """Save a new table revision and mark ALL dependent analyses, graphs & layouts stale."""
         existing = self.get_table(table_id)
+        if expected_revision is not None and int(expected_revision) != existing.revision:
+            raise RevisionConflictError(
+                f"Table '{table_id}' revision conflict: expected rev {expected_revision}, stored rev {existing.revision}."
+            )
         excl = existing.excluded_cells if excluded_cells is None else list(excluded_cells)
         sha = canonical_table_sha256(columns, rows)
         if sha == existing.data_sha256 and excl == existing.excluded_cells:
@@ -311,15 +380,30 @@ class BioStatDatabase:
                    VALUES (?,?,?,?,?,?)""",
                 (_uid("rev"), table_id, new_rev, sha, reason, now),
             )
-            # Propagate stale flag to all downstream analyses & graphs
+            # Propagate stale flag to all downstream analyses, graphs & referencing layouts
             self.conn.execute(
                 "UPDATE analyses SET is_stale=1, updated_utc=? WHERE table_id=?",
                 (now, table_id),
             )
+            affected_gids = [
+                r["graph_id"]
+                for r in self.conn.execute("SELECT graph_id FROM graphs WHERE table_id=?", (table_id,)).fetchall()
+            ]
             self.conn.execute(
                 "UPDATE graphs SET is_stale=1, updated_utc=? WHERE table_id=?",
                 (now, table_id),
             )
+            ref_tokens = {table_id} | {f"graph:{gid}" for gid in affected_gids}
+            for lr in self.conn.execute(
+                "SELECT layout_id, panel_ids_json FROM layouts WHERE project_id=?",
+                (existing.project_id,),
+            ).fetchall():
+                pids = json.loads(lr["panel_ids_json"] or "[]")
+                if any(str(pid) in ref_tokens for pid in pids):
+                    self.conn.execute(
+                        "UPDATE layouts SET is_stale=1, updated_utc=? WHERE layout_id=?",
+                        (now, lr["layout_id"]),
+                    )
             self.conn.execute("UPDATE projects SET updated_utc=? WHERE project_id=?", (now, existing.project_id))
 
         return TableData(
@@ -502,28 +586,38 @@ class BioStatDatabase:
         return AnalysisResult(**d)
 
     # ── Graphs ────────────────────────────────────────────────────────────
-    def save_graph(self, spec: GraphSpec) -> GraphSpec:
+    def save_graph(self, spec: GraphSpec, expected_revision: int | None = None) -> GraphSpec:
         gid = spec.graph_id or _uid("grp")
         now = utc_now_iso()
         opt_json = json.dumps(spec.options, ensure_ascii=False)
         with self.conn:
-            exists = self.conn.execute("SELECT 1 FROM graphs WHERE graph_id=?", (gid,)).fetchone()
+            exists = self.conn.execute(
+                "SELECT revision FROM graphs WHERE graph_id=?", (gid,)
+            ).fetchone()
             if exists:
+                cur_rev = int(exists["revision"])
+                if expected_revision is not None and int(expected_revision) != cur_rev:
+                    raise RevisionConflictError(
+                        f"Graph '{gid}' revision conflict: expected rev {expected_revision}, stored rev {cur_rev}."
+                    )
+                new_rev = cur_rev + 1
                 self.conn.execute(
                     """UPDATE graphs
-                       SET name=?, graph_type=?, analysis_id=?, options_json=?, is_stale=?, updated_utc=?
+                       SET name=?, graph_type=?, analysis_id=?, options_json=?, revision=?, is_stale=?, updated_utc=?
                        WHERE graph_id=?""",
-                    (spec.name, spec.graph_type, spec.analysis_id, opt_json, int(spec.is_stale), now, gid),
+                    (spec.name, spec.graph_type, spec.analysis_id, opt_json, new_rev, int(spec.is_stale), now, gid),
                 )
             else:
+                new_rev = 1
                 self.conn.execute(
                     """INSERT INTO graphs
                        (graph_id, project_id, table_id, analysis_id, name, graph_type,
-                        options_json, is_stale, created_utc, updated_utc)
-                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                    (gid, spec.project_id, spec.table_id, spec.analysis_id, spec.name, spec.graph_type, opt_json, int(spec.is_stale), now, now),
+                        options_json, revision, is_stale, created_utc, updated_utc)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (gid, spec.project_id, spec.table_id, spec.analysis_id, spec.name, spec.graph_type, opt_json, new_rev, int(spec.is_stale), now, now),
                 )
         spec.graph_id = gid
+        spec.revision = new_rev
         return spec
 
     def get_graph(self, graph_id: str) -> GraphSpec:
@@ -539,12 +633,16 @@ class BioStatDatabase:
             graph_type=r["graph_type"],
             options=json.loads(r["options_json"]),
             is_stale=bool(r["is_stale"]),
+            revision=int(r["revision"]) if "revision" in r.keys() else 1,
         )
 
     def rename_graph(self, graph_id: str, new_name: str) -> None:
         now = utc_now_iso()
         with self.conn:
-            self.conn.execute("UPDATE graphs SET name=?, updated_utc=? WHERE graph_id=?", (new_name, now, graph_id))
+            self.conn.execute(
+                "UPDATE graphs SET name=?, revision=revision+1, updated_utc=? WHERE graph_id=?",
+                (new_name, now, graph_id),
+            )
 
     def delete_graph(self, graph_id: str) -> None:
         with self.conn:
@@ -565,9 +663,270 @@ class BioStatDatabase:
                 graph_type=r["graph_type"],
                 options=json.loads(r["options_json"]),
                 is_stale=bool(r["is_stale"]),
+                revision=int(r["revision"]) if "revision" in r.keys() else 1,
             )
             for r in rows
         ]
+
+    # ── Layouts (Multi-panel Figures) ─────────────────────────────────────
+    def save_layout(self, spec: LayoutSpec, expected_revision: int | None = None) -> LayoutSpec:
+        lid = spec.layout_id or _uid("lay")
+        now = utc_now_iso()
+        pids_json = json.dumps([str(p or "") for p in spec.panel_ids], ensure_ascii=False)
+        opt_json = json.dumps(spec.options or {}, ensure_ascii=False)
+        nrows, ncols = int(spec.grid[0]), int(spec.grid[1])
+        with self.conn:
+            exists = self.conn.execute(
+                "SELECT revision FROM layouts WHERE layout_id=?", (lid,)
+            ).fetchone()
+            if exists:
+                cur_rev = int(exists["revision"])
+                if expected_revision is not None and int(expected_revision) != cur_rev:
+                    raise RevisionConflictError(
+                        f"Layout '{lid}' revision conflict: expected rev {expected_revision}, stored rev {cur_rev}."
+                    )
+                new_rev = cur_rev + 1
+                self.conn.execute(
+                    """UPDATE layouts
+                       SET name=?, grid_rows=?, grid_cols=?, panel_ids_json=?, options_json=?,
+                           revision=?, is_stale=?, updated_utc=?
+                       WHERE layout_id=?""",
+                    (spec.name, nrows, ncols, pids_json, opt_json, new_rev, int(spec.is_stale), now, lid),
+                )
+            else:
+                new_rev = 1
+                self.conn.execute(
+                    """INSERT INTO layouts
+                       (layout_id, project_id, name, grid_rows, grid_cols, panel_ids_json,
+                        options_json, revision, is_stale, created_utc, updated_utc)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (lid, spec.project_id, spec.name, nrows, ncols, pids_json, opt_json, new_rev, int(spec.is_stale), now, now),
+                )
+        spec.layout_id = lid
+        spec.revision = new_rev
+        return spec
+
+    def get_layout(self, layout_id: str) -> LayoutSpec:
+        r = self.conn.execute("SELECT * FROM layouts WHERE layout_id=?", (layout_id,)).fetchone()
+        if not r:
+            raise KeyError(f"Layout not found: {layout_id}")
+        return LayoutSpec(
+            layout_id=r["layout_id"],
+            project_id=r["project_id"],
+            name=r["name"],
+            grid=(int(r["grid_rows"]), int(r["grid_cols"])),
+            panel_ids=json.loads(r["panel_ids_json"] or "[]"),
+            options=json.loads(r["options_json"] or "{}"),
+            revision=int(r["revision"]),
+            is_stale=bool(r["is_stale"]),
+        )
+
+    def list_layouts(self, project_id: str) -> list[LayoutSpec]:
+        rows = self.conn.execute(
+            "SELECT * FROM layouts WHERE project_id=? ORDER BY created_utc ASC",
+            (project_id,),
+        ).fetchall()
+        return [
+            LayoutSpec(
+                layout_id=r["layout_id"],
+                project_id=r["project_id"],
+                name=r["name"],
+                grid=(int(r["grid_rows"]), int(r["grid_cols"])),
+                panel_ids=json.loads(r["panel_ids_json"] or "[]"),
+                options=json.loads(r["options_json"] or "{}"),
+                revision=int(r["revision"]),
+                is_stale=bool(r["is_stale"]),
+            )
+            for r in rows
+        ]
+
+    def rename_layout(self, layout_id: str, new_name: str) -> None:
+        now = utc_now_iso()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE layouts SET name=?, revision=revision+1, updated_utc=? WHERE layout_id=?",
+                (new_name, now, layout_id),
+            )
+
+    def delete_layout(self, layout_id: str) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM layouts WHERE layout_id=?", (layout_id,))
+
+    # ── Agent Permissions & Audit Log ─────────────────────────────────────
+    def get_agent_permissions(self) -> AgentPermissions:
+        r = self.conn.execute("SELECT * FROM agent_permissions WHERE id=1").fetchone()
+        if not r:
+            return AgentPermissions()
+        return AgentPermissions(
+            read_datasets=bool(r["read_datasets"]),
+            run_analysis=bool(r["run_analysis"]),
+            edit_graphs=bool(r["edit_graphs"]),
+            export_figures=bool(r["export_figures"]),
+            modify_original_datasets=bool(r["modify_original_datasets"]),
+        )
+
+    def set_agent_permissions(self, perms: AgentPermissions) -> AgentPermissions:
+        now = utc_now_iso()
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO agent_permissions
+                   (id, read_datasets, run_analysis, edit_graphs, export_figures, modify_original_datasets, updated_utc)
+                   VALUES (1, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     read_datasets=excluded.read_datasets,
+                     run_analysis=excluded.run_analysis,
+                     edit_graphs=excluded.edit_graphs,
+                     export_figures=excluded.export_figures,
+                     modify_original_datasets=excluded.modify_original_datasets,
+                     updated_utc=excluded.updated_utc""",
+                (
+                    int(bool(perms.read_datasets)),
+                    int(bool(perms.run_analysis)),
+                    int(bool(perms.edit_graphs)),
+                    int(bool(perms.export_figures)),
+                    int(bool(perms.modify_original_datasets)),
+                    now,
+                ),
+            )
+        return self.get_agent_permissions()
+
+    def record_audit_log(
+        self,
+        actor: str,
+        tool_name: str,
+        status: str,
+        *,
+        client_name: str = "",
+        project_id: str = "",
+        target_type: str = "",
+        target_id: str = "",
+        summary: str = "",
+        params: dict[str, Any] | None = None,
+        warnings: list[Any] | None = None,
+        duration_ms: float = 0.0,
+    ) -> str:
+        eid = _uid("aud")
+        now = utc_now_iso()
+        params_json = json.dumps(params or {}, ensure_ascii=False, default=str)
+        warnings_json = json.dumps(warnings or [], ensure_ascii=False, default=str)
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO agent_audit_log
+                   (event_id, timestamp_utc, actor, client_name, tool_name, project_id,
+                    target_type, target_id, status, summary, params_json, warnings_json, duration_ms)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    eid,
+                    now,
+                    actor,
+                    client_name,
+                    tool_name,
+                    project_id,
+                    target_type,
+                    target_id,
+                    status,
+                    summary,
+                    params_json,
+                    warnings_json,
+                    float(duration_ms),
+                ),
+            )
+        return eid
+
+    def list_audit_logs(
+        self,
+        limit: int = 200,
+        actor_filter: str = "",
+        status_filter: str = "",
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        args: list[Any] = []
+        if actor_filter and actor_filter != "all":
+            clauses.append("actor=?")
+            args.append(actor_filter)
+        if status_filter and status_filter != "all":
+            clauses.append("status=?")
+            args.append(status_filter)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        args.append(max(1, min(int(limit), 2000)))
+        rows = self.conn.execute(
+            f"SELECT * FROM agent_audit_log {where} ORDER BY rowid DESC LIMIT ?",
+            tuple(args),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["params"] = json.loads(d.pop("params_json") or "{}")
+            d["warnings"] = json.loads(d.pop("warnings_json") or "[]")
+            out.append(d)
+        return out
+
+    # ── GUI Navigation Queue & Sync Fingerprint ───────────────────────────
+    def enqueue_gui_navigation(
+        self,
+        target_type: str,
+        target_id: str = "",
+        requested_by: str = "mcp",
+    ) -> str:
+        rid = _uid("nav")
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO gui_navigation_requests
+                   (req_id, target_type, target_id, requested_by, consumed, created_utc)
+                   VALUES (?,?,?,?,0,?)""",
+                (rid, target_type, target_id, requested_by, utc_now_iso()),
+            )
+        return rid
+
+    def pop_gui_navigation_requests(self) -> list[dict[str, Any]]:
+        with self.conn:
+            rows = self.conn.execute(
+                "SELECT * FROM gui_navigation_requests WHERE consumed=0 ORDER BY rowid ASC"
+            ).fetchall()
+            if rows:
+                ids = [r["req_id"] for r in rows]
+                placeholders = ",".join("?" for _ in ids)
+                self.conn.execute(
+                    f"UPDATE gui_navigation_requests SET consumed=1 WHERE req_id IN ({placeholders})",
+                    tuple(ids),
+                )
+        return [dict(r) for r in rows]
+
+    def get_workspace_fingerprint(self, project_id: str) -> str:
+        parts: list[Any] = []
+        for sql in (
+            "SELECT COUNT(*), COALESCE(MAX(revision),0), COALESCE(MAX(updated_utc),''), COALESCE(SUM(is_archived),0) FROM tables WHERE project_id=?",
+            "SELECT COUNT(*), COALESCE(SUM(is_stale),0), COALESCE(MAX(updated_utc),'') FROM analyses WHERE project_id=?",
+            "SELECT COUNT(*), COALESCE(MAX(revision),0), COALESCE(SUM(is_stale),0), COALESCE(MAX(updated_utc),'') FROM graphs WHERE project_id=?",
+            "SELECT COUNT(*), COALESCE(MAX(revision),0), COALESCE(SUM(is_stale),0), COALESCE(MAX(updated_utc),'') FROM layouts WHERE project_id=?",
+        ):
+            parts.append(tuple(self.conn.execute(sql, (project_id,)).fetchone()))
+        parts.append(tuple(self.conn.execute(
+            "SELECT read_datasets, run_analysis, edit_graphs, export_figures, modify_original_datasets, updated_utc FROM agent_permissions WHERE id=1"
+        ).fetchone() or ()))
+        parts.append(tuple(self.conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid),0) FROM agent_audit_log"
+        ).fetchone()))
+        return repr(parts)
+
+    def count_distinct_hypothesis_methods_on_revision(self, table_id: str, table_revision: int) -> list[str]:
+        rows = self.conn.execute(
+            """SELECT DISTINCT method_id FROM analysis_runs
+               WHERE table_id=? AND table_revision=? AND status='ok'
+               ORDER BY method_id ASC""",
+            (table_id, int(table_revision)),
+        ).fetchall()
+        return [str(r["method_id"]) for r in rows]
+
+    def list_analysis_runs(self, analysis_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """SELECT run_id, table_id, table_revision, input_sha256, status, engine_id,
+                      engine_version, method_id, error_code, error_message, validated_status,
+                      duration_ms, created_utc
+               FROM analysis_runs WHERE analysis_id=? ORDER BY rowid DESC LIMIT ?""",
+            (analysis_id, int(limit)),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     # ── Strict Publication Export Gate ────────────────────────────────────
     def assert_exportable(self, analysis_id: str) -> AnalysisResult:

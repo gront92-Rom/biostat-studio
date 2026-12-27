@@ -45,13 +45,16 @@ from biostat_studio.core.models import (
     ColumnRole,
     ExportBlockedError,
     GraphSpec,
+    LayoutSpec,
     TableData,
     TableType,
 )
 from biostat_studio.core.prism_pzfx import import_prism_pzfx
 from biostat_studio.core.provenance import canonical_table_sha256, export_standalone_zip_bundle
-from biostat_studio.core.registry import get_engine
+from biostat_studio.core.service import BioStatService, summarize_by_biological_unit
+from biostat_studio.ui.agent_center_view import AgentCenterView
 from biostat_studio.ui.analyze_dialog import AnalyzeDialog
+from biostat_studio.ui.plot_engine import build_default_graph_options
 from biostat_studio.ui.graph_view import (
     GraphView,
     extract_stat_brackets,
@@ -66,20 +69,19 @@ from biostat_studio.ui.table_model import BioStatTableModel
 from biostat_studio.ui.table_view import BioStatTableView
 from biostat_studio.ui.theme import apply_light_theme
 from biostat_studio.validation.reference_cases import all_demo_tables
-from biostat_studio.workers.python_runner import run_python_analysis
-from biostat_studio.workers.r_runner import run_r_analysis
 
 
 class MainWindow(QMainWindow):
     def __init__(self, db_path: str | Path | None = None) -> None:
         super().__init__()
         apply_light_theme()
-        self.setWindowTitle("BioStat Studio v0.4 — Offline Biostatistics Workbench")
-        self.resize(1340, 840)
+        self.setWindowTitle("BioStat Studio v0.6 — Agent-Ready Biostatistics Platform")
+        self.resize(1360, 860)
 
         self.runtime = detect_runtime()
         target_db = Path(db_path) if db_path else (DEFAULT_DATA_DIR / "biostat_workspace.sqlite")
         self.db = BioStatDatabase(target_db)
+        self.service = BioStatService(self.db, runtime=self.runtime, default_actor="gui")
         self.project_id = self._ensure_project()
         self._active_table: TableData | None = None
         self._sheet_table_id: str | None = None
@@ -87,6 +89,7 @@ class MainWindow(QMainWindow):
         self._active_graph_id: str | None = None
         self._table_graph_state: dict[str, tuple[str, dict[str, Any]]] = {}
         self._suppress_save = False
+        self._last_ws_fingerprint = ""
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -102,6 +105,13 @@ class MainWindow(QMainWindow):
         if tables:
             self._load_table(tables[0]["table_id"])
             self._highlight_tree_item("table", tables[0]["table_id"])
+
+        self._last_ws_fingerprint = self.db.get_workspace_fingerprint(self.project_id)
+        # Two-way external sync timer (picks up CLI/MCP agent edits & open_in_gui requests)
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(1500)
+        self._sync_timer.timeout.connect(self._poll_external_workspace_changes)
+        self._sync_timer.start()
 
     def _ensure_project(self) -> str:
         projects = self.db.list_projects()
@@ -252,7 +262,13 @@ class MainWindow(QMainWindow):
 
         # Multi-panel Figure Layout (A–D)
         self.layout_view = LayoutView()
+        self.layout_view.layoutSaveRequested.connect(self._on_save_layout_requested)
         self.workspace_tabs.addTab(self.layout_view, "Layout (A–D)")
+
+        # Agent Center (S12: Codex / Antigravity / Python API / CLI, permissions & audit)
+        self.agent_center_view = AgentCenterView(self.db, self.runtime)
+        self.agent_center_view.openTargetRequested.connect(self.navigate_to_target)
+        self.workspace_tabs.addTab(self.agent_center_view, "Agent Center")
 
         clay.addWidget(self.workspace_tabs, 1)
         splitter.addWidget(center)
@@ -282,7 +298,8 @@ class MainWindow(QMainWindow):
         grp_tbl = QTreeWidgetItem(["Data tables"])
         grp_anl = QTreeWidgetItem(["Analyses"])
         grp_grp = QTreeWidgetItem(["Graphs"])
-        for g in (grp_tbl, grp_anl, grp_grp):
+        grp_lay = QTreeWidgetItem(["Layouts"])
+        for g in (grp_tbl, grp_anl, grp_grp, grp_lay):
             f = g.font(0)
             f.setBold(True)
             g.setFont(0, f)
@@ -313,11 +330,19 @@ class MainWindow(QMainWindow):
             it.setData(0, Qt.UserRole, ("graph", gp.graph_id))
             grp_grp.addChild(it)
 
-        for g in (grp_tbl, grp_anl, grp_grp):
+        saved_layouts = self.db.list_layouts(self.project_id)
+        for lay in saved_layouts:
+            suffix = "  [STALE]" if lay.is_stale else ""
+            it = QTreeWidgetItem([f"{lay.name}{suffix}"])
+            it.setData(0, Qt.UserRole, ("layout", lay.layout_id))
+            grp_lay.addChild(it)
+
+        for g in (grp_tbl, grp_anl, grp_grp, grp_lay):
             g.setExpanded(True)
         if cur_payload:
             self._highlight_tree_item(cur_payload[0], cur_payload[1])
         self._refresh_layout_sources()
+        self.layout_view.set_saved_layouts(saved_layouts)
 
     def _on_tree_context_menu(self, pos: Any) -> None:
         item = self.project_tree.itemAt(pos)
@@ -351,6 +376,8 @@ class MainWindow(QMainWindow):
                     self.db.rename_analysis(obj_id, clean)
                 elif kind == "graph":
                     self.db.rename_graph(obj_id, clean)
+                elif kind == "layout":
+                    self.db.rename_layout(obj_id, clean)
                 self._refresh_tree()
             return
         if chosen == act_remove:
@@ -377,6 +404,8 @@ class MainWindow(QMainWindow):
                 self.db.delete_graph(obj_id)
                 if self._active_graph_id == obj_id:
                     self._active_graph_id = None
+            elif kind == "layout":
+                self.db.delete_layout(obj_id)
             self._refresh_tree()
 
     def _verified_results_for_table(self, table_id: str) -> list[AnalysisResult]:
@@ -429,11 +458,12 @@ class MainWindow(QMainWindow):
             is_stale = any(a["is_stale"] for a in anls)
             has_err = any((self.db.get_latest_run(a["analysis_id"]) or type("X", (), {"status": "ok"})()).status != "ok" for a in anls)
             saved_state = self._table_graph_state.get(tbl.table_id)
+            v_res = self._verified_results_for_table(tbl.table_id)
             if saved_state is not None:
                 ptype, style = saved_state
             else:
                 ptype = infer_default_plot_type(tbl.table_type, scols, srows)
-                style = {}
+                style = build_default_graph_options(tbl.name, tbl.table_type, scols, srows, ptype, available_results=v_res)
             sources.append({
                 "id": t["table_id"],
                 "title": f"Table: {tbl.name}",
@@ -442,7 +472,7 @@ class MainWindow(QMainWindow):
                 "ptype": ptype,
                 "style": dict(style),
                 "verified_fit": None,
-                "stat_brackets": extract_stat_brackets_from_results(self._verified_results_for_table(tbl.table_id)),
+                "stat_brackets": extract_stat_brackets_from_results(v_res),
                 "is_stale": is_stale,
                 "has_error": has_err,
             })
@@ -468,6 +498,9 @@ class MainWindow(QMainWindow):
         elif kind == "graph":
             self._flush_active_table()
             self._open_graph(obj_id)
+        elif kind == "layout":
+            self._flush_active_table()
+            self._open_layout(obj_id)
 
     # ── Table lifecycle ───────────────────────────────────────────────────
     def _load_table(self, table_id: str) -> None:
@@ -540,7 +573,11 @@ class MainWindow(QMainWindow):
         if tbl_graphs:
             latest_gp = tbl_graphs[-1]
             return latest_gp.graph_type, dict(latest_gp.options or {})
-        return infer_default_plot_type(tbl.table_type, scols, srows, linked_result=linked_res), {}
+        ptype = infer_default_plot_type(tbl.table_type, scols, srows, linked_result=linked_res)
+        v_res = self._verified_results_for_table(tbl.table_id)
+        return ptype, build_default_graph_options(
+            tbl.name, tbl.table_type, scols, srows, ptype, linked_result=linked_res, available_results=v_res
+        )
 
     def _refresh_structured_and_audit(self, tbl: TableData) -> None:
         scols, srows = spreadsheet_to_structured(tbl, drop_missing_values=False)
@@ -804,118 +841,16 @@ class MainWindow(QMainWindow):
         srows: list[list[Any]],
         spec: AnalysisSpec,
     ) -> tuple[list[ColumnMeta], list[list[Any]], dict[str, Any] | None]:
-        """Explicitly collapse nested observations to 1 arithmetic mean per (subject, group/factor)."""
-        opts = spec.options or {}
-        if not opts.get("summarize_by_subject_mean"):
-            return scols, srows, None
-        subj_col = str(opts.get("summary_subject_col") or spec.role_mapping.get("subject_col") or "")
-        col_idx = {c.name: i for i, c in enumerate(scols)}
-        if not subj_col or subj_col not in col_idx:
-            return scols, srows, None
-
-        key_names = [subj_col]
-        for rk in ("group_col", "factor_a_col", "factor_b_col"):
-            cn = spec.role_mapping.get(rk)
-            if cn and cn in col_idx and cn not in key_names:
-                key_names.append(cn)
-        val_names = [c.name for c in scols if c.role == ColumnRole.VALUE and c.name != subj_col]
-        if not val_names:
-            return scols, srows, None
-
-        buckets: dict[tuple[Any, ...], dict[str, list[float]]] = {}
-        key_order: list[tuple[Any, ...]] = []
-        for r in srows:
-            kv = tuple(r[col_idx[k]] if col_idx[k] < len(r) else None for k in key_names)
-            if kv[0] is None or str(kv[0]).strip() == "":
-                continue
-            if kv not in buckets:
-                buckets[kv] = {vn: [] for vn in val_names}
-                key_order.append(kv)
-            for vn in val_names:
-                v = r[col_idx[vn]] if col_idx[vn] < len(r) else None
-                if isinstance(v, (int, float)):
-                    buckets[kv][vn].append(float(v))
-
-        out_cols = [ColumnMeta.from_dict(scols[col_idx[k]].to_dict()) for k in key_names] + [
-            ColumnMeta.from_dict(scols[col_idx[v]].to_dict()) for v in val_names
-        ]
-        out_rows: list[list[Any]] = []
-        for kv in key_order:
-            rec = list(kv)
-            for vn in val_names:
-                arr = buckets[kv][vn]
-                rec.append(sum(arr) / len(arr) if arr else None)
-            out_rows.append(rec)
-
-        n_units = len({str(kv[0]) for kv in key_order})
-        warn = {
-            "code": "BIOLOGICAL_UNIT_MEAN_SUMMARY",
-            "severity": "info",
-            "message": (
-                f"Explicit biological-unit mean summary applied before testing: "
-                f"{len(srows)} observations collapsed to {len(out_rows)} mean value(s) "
-                f"across {n_units} biological unit(s) ({', '.join(key_names)})."
-            ),
-        }
-        return out_cols, out_rows, warn
+        return summarize_by_biological_unit(scols, srows, spec)
 
     def _execute_and_show(self, spec: AnalysisSpec) -> None:
-        tbl = self.db.get_table(spec.table_id)
-        excl_set = {(int(r), int(c)) for r, c in tbl.excluded_cells}
-        bounds = (spec.options or {}).get("selection_bounds")
-        auto_attached: list[str] = []
-        if bounds and len(bounds) == 4:
-            r0, r1, c0, c1 = [int(x) for x in bounds]
-            hi_c = min(c1 + 1, len(tbl.columns))
-            selected_idx = list(range(c0, hi_c))
-            id_roles = ("subject", "subunit", "offset", "label")
-            prefix_idx = [i for i, col in enumerate(tbl.columns) if i not in selected_idx and col.role.value in id_roles]
-            auto_attached = [tbl.columns[i].name for i in prefix_idx]
-            keep_idx = prefix_idx + selected_idx
-            sub_cols = [tbl.columns[i] for i in keep_idx]
-            sub_rows = [
-                [None if (r, i) in excl_set else tbl.rows[r][i] for i in keep_idx]
-                for r in range(r0, min(r1 + 1, len(tbl.rows)))
-            ]
-            run_tbl = TableData(tbl.table_id, tbl.project_id, tbl.name, tbl.table_type, sub_cols, sub_rows)
-            input_sha = canonical_table_sha256(sub_cols, sub_rows)
-        else:
-            masked_rows = [
-                [None if (r, c) in excl_set else val for c, val in enumerate(row)]
-                for r, row in enumerate(tbl.rows)
-            ]
-            run_tbl = TableData(tbl.table_id, tbl.project_id, tbl.name, tbl.table_type, tbl.columns, masked_rows)
-            input_sha = canonical_table_sha256(tbl.columns, masked_rows) if excl_set else tbl.data_sha256
-        scols, srows = spreadsheet_to_structured(run_tbl, drop_missing_values=False)
-        scols, srows, bio_warn = self._summarize_by_biological_unit(scols, srows, spec)
-        eng = get_engine(spec.method_id, spec.engine_id)
-        if eng.runtime == "python":
-            res = run_python_analysis(spec, scols, srows, tbl.revision, input_sha)
-        else:
-            res = run_r_analysis(spec, scols, srows, tbl.revision, input_sha, self.runtime.rscript_exe)
-        if bio_warn is not None:
-            res.warnings.insert(0, bio_warn)
-            res.provenance["biological_unit_summary"] = True
-            res.provenance["summary_subject_col"] = spec.options.get("summary_subject_col")
-            if bio_warn["message"] not in res.methods_text_en:
-                res.methods_text_en += f" {bio_warn['message']}"
-                res.methods_text_ru += f" {bio_warn['message']}"
-        if excl_set:
-            res.warnings.insert(0, {
-                "code": "PRISM_EXCLUDED_MASKED",
-                "severity": "warning",
-                "message": f"{len(excl_set)} cell(s) flagged excluded were masked from analysis while retained verbatim in raw storage.",
-            })
-        if bounds:
-            res.provenance["selection_bounds"] = list(bounds)
-            res.provenance["slice_sha256"] = input_sha
-            if auto_attached:
-                res.provenance["auto_attached_id_cols"] = auto_attached
-        self.db.record_analysis_run(res, table_sha_at_run=tbl.data_sha256)
+        res = self.service.execute_analysis_spec(spec, actor="gui", enforce_guards=False)
         self._active_analysis_id = spec.analysis_id
         self._refresh_tree()
         self._highlight_tree_item("analysis", spec.analysis_id)
         self.results_view.show_result(res)
+        self.agent_center_view.refresh()
+        self._last_ws_fingerprint = self.db.get_workspace_fingerprint(self.project_id)
         self.workspace_tabs.setCurrentIndex(2)
 
     def _open_analysis(self, analysis_id: str) -> None:
@@ -933,8 +868,12 @@ class MainWindow(QMainWindow):
         self._active_table = tbl
         self._active_analysis_id = analysis_id
         scols, srows = spreadsheet_to_structured(tbl)
+        v_res = self._verified_results_for_table(tbl.table_id)
         gtype = infer_default_plot_type(tbl.table_type, scols, srows, linked_result=res)
-        style_opts = dict(self._table_graph_state.get(tbl.table_id, ("", {}))[1])
+        base_opts = build_default_graph_options(
+            tbl.name, tbl.table_type, scols, srows, gtype, linked_result=res, available_results=v_res
+        )
+        style_opts = {**base_opts, **dict(self._table_graph_state.get(tbl.table_id, ("", {}))[1])}
         if res and res.method_id == "nonlinear_regression":
             mname = str(res.metrics.get("model", "")).lower()
             if "exp" in mname:
@@ -1009,11 +948,18 @@ class MainWindow(QMainWindow):
         is_stale = bool(linked.is_stale) if linked else False
         has_err = bool(linked and linked.status != "ok")
 
+        v_res = self._verified_results_for_table(tbl.table_id)
         if tbl.table_id in self._table_graph_state:
-            gtype, style_opts = self._table_graph_state[tbl.table_id]
+            gtype, prev_opts = self._table_graph_state[tbl.table_id]
+            base_opts = build_default_graph_options(
+                tbl.name, tbl.table_type, scols, srows, gtype, linked_result=linked, available_results=v_res
+            )
+            style_opts = {**base_opts, **dict(prev_opts)}
         else:
             gtype = infer_default_plot_type(tbl.table_type, scols, srows, linked_result=linked)
-            style_opts = {}
+            style_opts = build_default_graph_options(
+                tbl.name, tbl.table_type, scols, srows, gtype, linked_result=linked, available_results=v_res
+            )
 
         gp = GraphSpec(
             graph_id="",
@@ -1146,7 +1092,107 @@ class MainWindow(QMainWindow):
         export_standalone_zip_bundle(path, spec, res, scols, srows)
         self.status_bar.showMessage(f"Exported standalone reproducible bundle to {path}", 5000)
 
+    def _open_layout(self, layout_id: str) -> None:
+        try:
+            lay = self.db.get_layout(layout_id)
+        except KeyError:
+            return
+        self._refresh_layout_sources()
+        self.layout_view.set_saved_layouts(self.db.list_layouts(self.project_id), select_id=lay.layout_id)
+        self.layout_view.load_layout_spec(lay)
+        self._highlight_tree_item("layout", lay.layout_id)
+        self.workspace_tabs.setCurrentIndex(4)
+
+    def _on_save_layout_requested(self, layout_id: str, grid: tuple[int, int], panel_ids: list[str]) -> None:
+        lopts = self.layout_view.current_layout_options()
+        if layout_id:
+            try:
+                existing = self.db.get_layout(layout_id)
+                existing.grid = (int(grid[0]), int(grid[1]))
+                existing.panel_ids = list(panel_ids)
+                existing.options = dict(lopts)
+                existing.is_stale = False
+                saved = self.db.save_layout(existing)
+                self._refresh_tree()
+                self.layout_view.set_saved_layouts(self.db.list_layouts(self.project_id), select_id=saved.layout_id)
+                self.status_bar.showMessage(f"Saved layout '{saved.name}' (rev {saved.revision}).", 4000)
+                return
+            except KeyError:
+                pass
+        name, ok = QInputDialog.getText(self, "Save layout", "Layout name:", text=f"Figure Layout {len(self.db.list_layouts(self.project_id)) + 1}")
+        if not ok or not name.strip():
+            return
+        saved = self.db.save_layout(LayoutSpec("", self.project_id, name.strip(), (int(grid[0]), int(grid[1])), list(panel_ids), options=dict(lopts)))
+        self._refresh_tree()
+        self.layout_view.set_saved_layouts(self.db.list_layouts(self.project_id), select_id=saved.layout_id)
+        self.status_bar.showMessage(f"Saved layout '{saved.name}' (rev {saved.revision}).", 4000)
+
+    def navigate_to_target(self, target_type: str, target_id: str = "") -> None:
+        t = str(target_type or "").lower().strip()
+        if t == "table" and target_id:
+            self._load_table(target_id)
+            self.workspace_tabs.setCurrentIndex(0)
+        elif t == "analysis" and target_id:
+            self._open_analysis(target_id)
+        elif t == "graph" and target_id:
+            self._open_graph(target_id)
+        elif t == "layout" and target_id:
+            self._open_layout(target_id)
+        elif t == "agent_center":
+            self.agent_center_view.refresh()
+            self.workspace_tabs.setCurrentIndex(5)
+
+    def _poll_external_workspace_changes(self) -> None:
+        if self._save_timer.isActive():
+            return
+        try:
+            nav_reqs = self.db.pop_gui_navigation_requests()
+            fp = self.db.get_workspace_fingerprint(self.project_id)
+        except Exception:
+            return
+        changed = fp != self._last_ws_fingerprint
+        if changed:
+            self._last_ws_fingerprint = fp
+            self._refresh_tree()
+            if self._active_table is not None:
+                try:
+                    fresh_tbl = self.db.get_table(self._active_table.table_id)
+                    if fresh_tbl.data_sha256 != self._active_table.data_sha256 or fresh_tbl.revision != self._active_table.revision:
+                        self._load_table(fresh_tbl.table_id)
+                except KeyError:
+                    pass
+            if self._active_graph_id:
+                try:
+                    gp = self.db.get_graph(self._active_graph_id)
+                    tbl = self.db.get_table(gp.table_id)
+                    scols, srows = spreadsheet_to_structured(tbl)
+                    linked = self.db.get_latest_run(gp.analysis_id) if gp.analysis_id else None
+                    self.graph_view.set_data(
+                        gp.name,
+                        scols,
+                        srows,
+                        is_stale=gp.is_stale,
+                        has_error=bool(linked and linked.status != "ok"),
+                        preferred_type=gp.graph_type,
+                        linked_result=linked,
+                        style_options=dict(gp.options or {}),
+                        available_results=self._verified_results_for_table(tbl.table_id),
+                    )
+                except KeyError:
+                    self._active_graph_id = None
+            if self._active_analysis_id:
+                try:
+                    self.results_view.show_result(self.db.get_latest_run(self._active_analysis_id))
+                except KeyError:
+                    pass
+            self.agent_center_view.refresh()
+            self.status_bar.showMessage("Synced external agent changes.", 4000)
+
+        for req in nav_reqs:
+            self.navigate_to_target(str(req.get("target_type", "")), str(req.get("target_id", "")))
+
     def closeEvent(self, event) -> None:
+        self._sync_timer.stop()
         self._flush_active_table()
         self.db.close()
         super().closeEvent(event)

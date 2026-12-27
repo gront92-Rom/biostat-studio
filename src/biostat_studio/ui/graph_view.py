@@ -39,9 +39,12 @@ from biostat_studio.ui.comparison_tool import (
     ComparisonBracketsDialog,
     _uid_bracket,
 )
+from biostat_studio.ui.physical_canvas import FixedPhysicalSizeCanvas, PhysicalPageStage
 from biostat_studio.ui.plot_engine import (
     BRACKET_FORMAT_ITEMS,
     BRACKET_STYLE_ITEMS,
+    CARDIAC_PLOT_TYPE_ITEMS,
+    CARDIAC_PLOT_TYPE_KEYS,
     DEFAULT_PALETTE,
     MM,
     PLOT_PRESETS,
@@ -49,6 +52,7 @@ from biostat_studio.ui.plot_engine import (
     PRESET_ITEMS,
     PROOFING_ITEMS,
     PlotReport,
+    audit_figure_quality,
     build_figure_caption,
     export_plot_figure,
     extract_stat_brackets,
@@ -100,11 +104,20 @@ class GraphView(QWidget):
         bar = QHBoxLayout()
         bar.addWidget(QLabel("Plot:"))
         self.plot_type = QComboBox()
-        self.plot_type.setMinimumWidth(220)
+        self.plot_type.setMinimumWidth(210)
         for label, key in PLOT_TYPE_ITEMS:
             self.plot_type.addItem(label, key)
-        self.plot_type.currentIndexChanged.connect(self._on_user_change)
+        self.plot_type.currentIndexChanged.connect(self._on_core_plot_type_changed)
         bar.addWidget(self.plot_type)
+
+        self.toolkit_combo = QComboBox()
+        self.toolkit_combo.setMinimumWidth(190)
+        self.toolkit_combo.setToolTip("S10.6 Cardiac Physiology Toolkit plot modes")
+        self.toolkit_combo.addItem("Standard (core)", "")
+        for label, key in CARDIAC_PLOT_TYPE_ITEMS:
+            self.toolkit_combo.addItem(label, key)
+        self.toolkit_combo.currentIndexChanged.connect(self._on_user_change)
+        bar.addWidget(self.toolkit_combo)
 
         self.stale_lbl = QLabel("")
         self.stale_lbl.setWordWrap(False)
@@ -117,15 +130,30 @@ class GraphView(QWidget):
 
         self.btn_svg = QPushButton("Export SVG")
         self.btn_pdf = QPushButton("Export PDF")
+        self.btn_eps = QPushButton("EPS")
         self.btn_png = QPushButton("Export PNG (600 dpi)")
         self.btn_tiff = QPushButton("Export TIFF (300 dpi)")
+        self.dpi_combo = QComboBox()
+        self.dpi_combo.setToolTip("Override raster export DPI (PNG / TIFF)")
+        self.dpi_combo.addItem("Auto DPI", None)
+        self.dpi_combo.addItem("300 dpi", 300)
+        self.dpi_combo.addItem("450 dpi", 450)
+        self.dpi_combo.addItem("600 dpi", 600)
+        self.dpi_combo.addItem("1200 dpi", 1200)
+        self.btn_audit = QPushButton("QC Audit")
+        self.btn_audit.setToolTip("Run S10.3 Scientific Figure Audit (typography, strokes, overlaps, whitespace, CVD, honesty)")
         self.btn_svg.clicked.connect(lambda: self.export_figure("svg"))
         self.btn_pdf.clicked.connect(lambda: self.export_figure("pdf"))
+        self.btn_eps.clicked.connect(lambda: self.export_figure("eps"))
         self.btn_png.clicked.connect(lambda: self.export_figure("png"))
         self.btn_tiff.clicked.connect(lambda: self.export_figure("tiff"))
+        self.btn_audit.clicked.connect(self.open_qc_audit_dialog)
         bar.addWidget(self.btn_draw_bracket_top)
+        bar.addWidget(self.btn_audit)
+        bar.addWidget(self.dpi_combo)
         bar.addWidget(self.btn_svg)
         bar.addWidget(self.btn_pdf)
+        bar.addWidget(self.btn_eps)
         bar.addWidget(self.btn_png)
         bar.addWidget(self.btn_tiff)
         root.addLayout(bar)
@@ -142,9 +170,10 @@ class GraphView(QWidget):
             facecolor="#ffffff",
             layout="constrained",
         )
-        self.canvas = FigureCanvasQTAgg(self.fig)
+        self.canvas = FixedPhysicalSizeCanvas(self.fig, init_preset.width_mm, init_preset.height_mm)
+        self.page_stage = PhysicalPageStage(self.canvas)
         self.canvas.mpl_connect("button_press_event", self._on_canvas_click)
-        left_lay.addWidget(self.canvas, 1)
+        left_lay.addWidget(self.page_stage, 1)
 
         cap_row = QHBoxLayout()
         cap_row.setContentsMargins(0, 0, 0, 0)
@@ -216,7 +245,7 @@ class GraphView(QWidget):
         self.marker_combo.addItem("Triangle (^)", "^")
         self.size_spin = QDoubleSpinBox()
         self.size_spin.setRange(12, 160)
-        self.size_spin.setValue(38)
+        self.size_spin.setValue(init_preset.marker_size)
         self.fit_combo = QComboBox()
         self.fit_combo.addItem("No curve fit", "none")
         self.fit_combo.addItem("Linear OLS", "linear")
@@ -235,6 +264,9 @@ class GraphView(QWidget):
         self.bracket_fmt_combo = QComboBox()
         for label, key in BRACKET_FORMAT_ITEMS:
             self.bracket_fmt_combo.addItem(label, key)
+        idx_st = self.bracket_fmt_combo.findData("stars")
+        if idx_st >= 0:
+            self.bracket_fmt_combo.setCurrentIndex(idx_st)
         self.bracket_hide_ns_chk = QCheckBox("Hide ns (p ≥ 0.05)")
         self.bracket_style_combo = QComboBox()
         for label, key in BRACKET_STYLE_ITEMS:
@@ -267,8 +299,8 @@ class GraphView(QWidget):
             self.ymax_edit,
         ):
             w.editingFinished.connect(self._on_user_change)
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         for c in (
-            self.preset_combo,
             self.x_col_combo,
             self.y_col_combo,
             self.group_col_combo,
@@ -327,11 +359,54 @@ class GraphView(QWidget):
         cpf.addRow(self.btn_run_stat)
         cpf.addRow(self.brackets_summary_lbl)
 
+        adv_box = QGroupBox("Hierarchical & Cardiac options")
+        af = QFormLayout(adv_box)
+        af.setContentsMargins(8, 10, 8, 8)
+        af.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        self.obs_layout_combo = QComboBox()
+        self.obs_layout_combo.addItem("Jitter", "jitter")
+        self.obs_layout_combo.addItem("Beeswarm (packed)", "beeswarm")
+        self.obs_layout_combo.addItem("Violin + Beeswarm", "violin")
+        self.obs_layout_combo.setCurrentIndex(1)  # default clean packed beeswarm
+        self.superplot_center_combo = QComboBox()
+        self.superplot_center_combo.addItem("Mean", "mean")
+        self.superplot_center_combo.addItem("Median (IQR)", "median")
+        self.split_col_combo = QComboBox()
+        self.offset_col_combo = QComboBox()
+        for cb in (self.split_col_combo, self.offset_col_combo):
+            cb.setMinimumContentsLength(8)
+            cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            cb.addItem("(none)" if cb is self.split_col_combo else "(auto)", "")
+        self.scale_bar_chk = QCheckBox("L-shaped scale bar (traces)")
+        self.indiv_traces_chk = QCheckBox("Show individual traces")
+        self.indiv_traces_chk.setChecked(True)
+        self.pacing_hz_edit = QLineEdit()
+        self.pacing_hz_edit.setPlaceholderText("e.g. 1.0")
+        self.drug_bar_edit = QLineEdit()
+        self.drug_bar_edit.setPlaceholderText("e.g. ISO:20-80")
+        self.slope1_chk = QCheckBox("Slope = 1 ref (restitution)")
+        for w in (self.pacing_hz_edit, self.drug_bar_edit):
+            w.editingFinished.connect(self._on_user_change)
+        for cb in (self.obs_layout_combo, self.superplot_center_combo, self.split_col_combo, self.offset_col_combo):
+            cb.currentIndexChanged.connect(self._on_user_change)
+        for ck in (self.scale_bar_chk, self.indiv_traces_chk, self.slope1_chk):
+            ck.stateChanged.connect(self._on_user_change)
+        af.addRow("Replicate layout:", self.obs_layout_combo)
+        af.addRow("Unit center:", self.superplot_center_combo)
+        af.addRow("Sub-factor / Split:", self.split_col_combo)
+        af.addRow("Offset / 2nd col:", self.offset_col_combo)
+        af.addRow("", self.scale_bar_chk)
+        af.addRow("", self.indiv_traces_chk)
+        af.addRow("Pacing Hz:", self.pacing_hz_edit)
+        af.addRow("Drug bar:", self.drug_bar_edit)
+        af.addRow("", self.slope1_chk)
+
         side_wrap = QWidget()
         side_lay = QVBoxLayout(side_wrap)
         side_lay.setContentsMargins(0, 0, 0, 0)
         side_lay.setSpacing(6)
         side_lay.addWidget(ctrl_box)
+        side_lay.addWidget(adv_box)
         side_lay.addWidget(comp_box)
         side_lay.addStretch(1)
 
@@ -340,12 +415,29 @@ class GraphView(QWidget):
         split.setSizes([720, 315])
         root.addWidget(split, 1)
 
+    def _on_preset_changed(self, *_args: Any) -> None:
+        preset_obj = PLOT_PRESETS.get(self.current_preset_key(), PLOT_PRESETS["journal_90mm"])
+        self.size_spin.blockSignals(True)
+        self.size_spin.setValue(preset_obj.marker_size)
+        self.size_spin.blockSignals(False)
+        self._on_user_change()
+
+    def _on_core_plot_type_changed(self, *_args: Any) -> None:
+        if self.toolkit_combo.currentIndex() != 0:
+            self.toolkit_combo.blockSignals(True)
+            self.toolkit_combo.setCurrentIndex(0)
+            self.toolkit_combo.blockSignals(False)
+        self._on_user_change()
+
     def _on_user_change(self, *_args: Any) -> None:
         self.render()
         if not self._suppress_emit:
             self.graphChanged.emit(self.current_plot_type(), self.get_style())
 
     def current_plot_type(self) -> str:
+        tk = str(self.toolkit_combo.currentData() or "")
+        if tk:
+            return tk
         return str(self.plot_type.currentData() or "grouped_scatter")
 
     def current_preset_key(self) -> str:
@@ -357,16 +449,18 @@ class GraphView(QWidget):
     def _refresh_column_combos(self, cols: list[ColumnMeta], style_overrides: dict[str, Any] | None = None) -> None:
         ov = style_overrides or {}
         mapping = [
-            (self.x_col_combo, ov.get("x_col", "")),
-            (self.y_col_combo, ov.get("y_col", "")),
-            (self.group_col_combo, ov.get("group_col", "")),
-            (self.unit_col_combo, ov.get("unit_col", "")),
+            (self.x_col_combo, ov.get("x_col", ""), "(auto)"),
+            (self.y_col_combo, ov.get("y_col", ""), "(auto)"),
+            (self.group_col_combo, ov.get("group_col", ""), "(auto)"),
+            (self.unit_col_combo, ov.get("unit_col", ""), "(auto)"),
+            (self.split_col_combo, ov.get("split_col", ""), "(none)"),
+            (self.offset_col_combo, ov.get("offset_col", ""), "(auto)"),
         ]
-        for cb, desired in mapping:
+        for cb, desired, empty_lbl in mapping:
             prev = desired if style_overrides is not None else (cb.currentData() or "")
             cb.blockSignals(True)
             cb.clear()
-            cb.addItem("(auto)", "")
+            cb.addItem(empty_lbl, "")
             for c in cols:
                 cb.addItem(f"{c.name} [{c.role.value}]", c.name)
             idx = cb.findData(prev)
@@ -421,7 +515,31 @@ class GraphView(QWidget):
             "y_col": self.y_col_combo.currentData() or "",
             "group_col": self.group_col_combo.currentData() or "",
             "unit_col": self.unit_col_combo.currentData() or "",
+            "superplot_obs_layout": str(self.obs_layout_combo.currentData() or "jitter"),
+            "superplot_center": str(self.superplot_center_combo.currentData() or "mean"),
+            "split_col": self.split_col_combo.currentData() or "",
+            "offset_col": self.offset_col_combo.currentData() or "",
+            "scale_bar_mode": self.scale_bar_chk.isChecked(),
+            "show_individual_traces": self.indiv_traces_chk.isChecked(),
+            "pacing_hz": self.pacing_hz_edit.text().strip() or None,
+            "restitution_show_slope1": self.slope1_chk.isChecked(),
+            **self._parse_drug_bar(self.drug_bar_edit.text().strip()),
         }
+
+    @staticmethod
+    def _parse_drug_bar(raw: str) -> dict[str, Any]:
+        if not raw:
+            return {"drug_label": "", "drug_start": None, "drug_end": None}
+        if ":" in raw:
+            lbl, rng = raw.split(":", 1)
+            if "-" in rng:
+                s_raw, e_raw = rng.split("-", 1)
+                try:
+                    return {"drug_label": lbl.strip(), "drug_start": float(s_raw.strip()), "drug_end": float(e_raw.strip())}
+                except ValueError:
+                    return {"drug_label": lbl.strip(), "drug_start": None, "drug_end": None}
+            return {"drug_label": lbl.strip(), "drug_start": None, "drug_end": None}
+        return {"drug_label": raw.strip(), "drug_start": None, "drug_end": None}
 
     def set_style(self, opts: dict[str, Any] | None, *, _render: bool = True) -> None:
         st = opts or {}
@@ -462,7 +580,7 @@ class GraphView(QWidget):
             anns = st.get("stat_annotations")
             self._stat_annotations = [dict(a) for a in anns] if isinstance(anns, list) else []
             for cb, key, default in (
-                (self.bracket_fmt_combo, "bracket_format", "stars_p"),
+                (self.bracket_fmt_combo, "bracket_format", "stars"),
                 (self.bracket_style_combo, "bracket_line_style", "bracket"),
             ):
                 idx = cb.findData(st.get(key, default))
@@ -475,9 +593,28 @@ class GraphView(QWidget):
                 (self.y_col_combo, "y_col"),
                 (self.group_col_combo, "group_col"),
                 (self.unit_col_combo, "unit_col"),
+                (self.split_col_combo, "split_col"),
+                (self.offset_col_combo, "offset_col"),
             ):
                 idx = cb.findData(st.get(key, "") or "")
                 cb.setCurrentIndex(idx if idx >= 0 else 0)
+            for cb, key, default in (
+                (self.obs_layout_combo, "superplot_obs_layout", "beeswarm"),
+                (self.superplot_center_combo, "superplot_center", "mean"),
+            ):
+                idx = cb.findData(st.get(key, default))
+                cb.setCurrentIndex(idx if idx >= 0 else 0)
+            self.scale_bar_chk.setChecked(bool(st.get("scale_bar_mode", False)))
+            self.indiv_traces_chk.setChecked(bool(st.get("show_individual_traces", True)))
+            self.pacing_hz_edit.setText("" if st.get("pacing_hz") in (None, "") else str(st.get("pacing_hz")))
+            self.slope1_chk.setChecked(bool(st.get("restitution_show_slope1", False)))
+            dlbl = str(st.get("drug_label", "") or "").strip()
+            ds = st.get("drug_start")
+            de = st.get("drug_end")
+            if dlbl and ds is not None and de is not None:
+                self.drug_bar_edit.setText(f"{dlbl}:{ds:g}-{de:g}")
+            else:
+                self.drug_bar_edit.setText(dlbl)
         finally:
             self._suppress_emit = prev_suppress
         if _render:
@@ -513,11 +650,21 @@ class GraphView(QWidget):
                 self.set_style(style_options, _render=False)
 
             if preferred_type:
-                idx = self.plot_type.findData(preferred_type)
-                if idx >= 0:
-                    self.plot_type.blockSignals(True)
-                    self.plot_type.setCurrentIndex(idx)
-                    self.plot_type.blockSignals(False)
+                if preferred_type in CARDIAC_PLOT_TYPE_KEYS:
+                    tidx = self.toolkit_combo.findData(preferred_type)
+                    if tidx >= 0:
+                        self.toolkit_combo.blockSignals(True)
+                        self.toolkit_combo.setCurrentIndex(tidx)
+                        self.toolkit_combo.blockSignals(False)
+                else:
+                    self.toolkit_combo.blockSignals(True)
+                    self.toolkit_combo.setCurrentIndex(0)
+                    self.toolkit_combo.blockSignals(False)
+                    idx = self.plot_type.findData(preferred_type)
+                    if idx >= 0:
+                        self.plot_type.blockSignals(True)
+                        self.plot_type.setCurrentIndex(idx)
+                        self.plot_type.blockSignals(False)
         finally:
             self._suppress_emit = False
         self.render()
@@ -739,7 +886,7 @@ class GraphView(QWidget):
         blocking.extend(report.blocking_issues)
 
         is_blocked = bool(blocking)
-        for b in (self.btn_svg, self.btn_pdf, self.btn_png, self.btn_tiff):
+        for b in (self.btn_svg, self.btn_pdf, self.btn_eps, self.btn_png, self.btn_tiff):
             b.setEnabled(not is_blocked)
 
         proof = self.current_proofing_mode()
@@ -765,8 +912,8 @@ class GraphView(QWidget):
 
     def render(self) -> None:
         preset = PLOT_PRESETS.get(self.current_preset_key(), PLOT_PRESETS["journal_90mm"])
-        self.fig.set_size_inches(preset.width_mm * MM, preset.height_mm * MM, forward=False)
-        self.fig.set_dpi(preset.screen_dpi)
+        self.canvas.set_physical_size_mm(preset.width_mm, preset.height_mm)
+        self.page_stage.relayout_canvas()
         self.fig.clear()
         ax = self.fig.add_subplot(111)
         display_title = self.title_edit.text().strip() or self._title
@@ -799,10 +946,34 @@ class GraphView(QWidget):
         self._update_export_gate(report)
         self.canvas.draw_idle()
 
-    def export_to_path(self, output_path: str | Path, fmt: str) -> bool:
-        return self.export_figure(fmt, output_path=output_path)
+    def run_qc_audit(self) -> dict[str, Any]:
+        """Execute headless S10.3 Scientific Figure Audit without touching the Qt canvas."""
+        display_title = self.title_edit.text().strip() or self._title
+        return audit_figure_quality(
+            display_title,
+            self._cols,
+            self._rows,
+            self.current_plot_type(),
+            style=self.get_style(),
+            verified_fit=self._verified_fit,
+            stat_brackets=self._stat_brackets,
+        )
 
-    def export_figure(self, fmt: str, output_path: str | Path | None = None) -> bool:
+    def open_qc_audit_dialog(self) -> None:
+        audit = self.run_qc_audit()
+        lines = [
+            f"Overall: {audit['overall_status'].upper()}  ·  Preset: {audit['preset']} ({audit['width_mm']:.0f} × {audit['height_mm']:.0f} mm)",
+            "",
+        ]
+        icon_map = {"pass": "PASS", "warning": "WARN", "fail": "FAIL"}
+        for chk in audit["checks"]:
+            lines.append(f"[{icon_map.get(chk['status'], chk['status'])}] {chk['label']}: {chk['detail']}")
+        QMessageBox.information(self, "Scientific Figure Audit (S10.3)", "\n".join(lines))
+
+    def export_to_path(self, output_path: str | Path, fmt: str, *, dpi: int | None = None) -> bool:
+        return self.export_figure(fmt, output_path=output_path, dpi=dpi)
+
+    def export_figure(self, fmt: str, output_path: str | Path | None = None, *, dpi: int | None = None) -> bool:
         reasons: list[str] = []
         if self._has_error:
             reasons.append("Linked analysis is in ERROR state.")
@@ -824,6 +995,7 @@ class GraphView(QWidget):
         else:
             target = Path(output_path)
 
+        eff_dpi = dpi if dpi is not None else self.dpi_combo.currentData()
         display_title = self.title_edit.text().strip() or self._title
         report = export_plot_figure(
             target,
@@ -835,9 +1007,13 @@ class GraphView(QWidget):
             style=self.get_style(),
             verified_fit=self._verified_fit,
             stat_brackets=self._stat_brackets,
+            dpi=eff_dpi,
         )
         if not report.is_exportable:
             if output_path is None:
                 QMessageBox.warning(self, "Export blocked", "\n".join(report.blocking_issues))
             return False
+        ver = (report.metadata or {}).get("export_verification") or {}
+        if output_path is None and ver and not ver.get("verified", True):
+            QMessageBox.warning(self, "Export verification warning", "\n".join(ver.get("issues", [])))
         return True

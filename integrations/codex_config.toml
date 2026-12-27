@@ -1,0 +1,7 @@
+# BioStat Studio MCP Server configuration snippet for Codex (~/.codex/config.toml)
+# Copy this block manually or run: scripts/configure_mcp_clients.ps1 -ApplyCodex
+
+[mcp_servers.biostat]
+command = "C:/Users/Roman/biostat-studio/.venv/Scripts/python.exe"
+args = ["-m", "biostat_studio.mcp_server", "--client", "codex"]
+tool_timeout_sec = 600

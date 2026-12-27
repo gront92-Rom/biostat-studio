@@ -27,6 +27,18 @@ class AggregationForbiddenError(BioStatError):
     """Raised when duplicate within-subject observations would be silently aggregated."""
 
 
+class PermissionDeniedError(BioStatError):
+    """Raised when an agent or caller lacks permission for a requested operation."""
+
+
+class RevisionConflictError(BioStatError):
+    """Raised on optimistic locking mismatch (expected_revision != stored revision)."""
+
+
+class ScientificGuardError(BioStatError):
+    """Raised when an operation violates a mandatory scientific integrity guard."""
+
+
 class TableType(str, Enum):
     COLUMN = "column"
     XY = "xy"
@@ -250,9 +262,103 @@ class GraphSpec:
     table_id: str
     analysis_id: str | None
     name: str
-    graph_type: str  # "superplot" | "grouped_scatter" | "paired" | "dose_response" | "distribution" | "correlation"
+    graph_type: str  # "superplot" | "grouped_scatter" | "paired" | "xy" | "xy_line" | "bar_points" | "distribution"
     options: dict[str, Any] = field(default_factory=dict)
     is_stale: bool = False
+    revision: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "project_id": self.project_id,
+            "table_id": self.table_id,
+            "analysis_id": self.analysis_id,
+            "name": self.name,
+            "graph_type": self.graph_type,
+            "options": dict(self.options),
+            "is_stale": bool(self.is_stale),
+            "revision": int(self.revision),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> GraphSpec:
+        return cls(
+            graph_id=str(d.get("graph_id", "")),
+            project_id=str(d["project_id"]),
+            table_id=str(d["table_id"]),
+            analysis_id=d.get("analysis_id") or None,
+            name=str(d["name"]),
+            graph_type=str(d["graph_type"]),
+            options=dict(d.get("options", {})),
+            is_stale=bool(d.get("is_stale", False)),
+            revision=int(d.get("revision", 1)),
+        )
+
+
+@dataclass
+class LayoutSpec:
+    layout_id: str
+    project_id: str
+    name: str
+    grid: tuple[int, int] = (2, 2)
+    panel_ids: list[str] = field(default_factory=list)  # e.g. ["graph:grp_xxx", "tbl_yyy", ""]
+    options: dict[str, Any] = field(default_factory=dict)
+    revision: int = 1
+    is_stale: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "layout_id": self.layout_id,
+            "project_id": self.project_id,
+            "name": self.name,
+            "grid": [int(self.grid[0]), int(self.grid[1])],
+            "panel_ids": list(self.panel_ids),
+            "options": dict(self.options),
+            "revision": int(self.revision),
+            "is_stale": bool(self.is_stale),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> LayoutSpec:
+        g = d.get("grid", (2, 2))
+        return cls(
+            layout_id=str(d.get("layout_id", "")),
+            project_id=str(d["project_id"]),
+            name=str(d["name"]),
+            grid=(int(g[0]), int(g[1])),
+            panel_ids=[str(x or "") for x in d.get("panel_ids", [])],
+            options=dict(d.get("options", {})),
+            revision=int(d.get("revision", 1)),
+            is_stale=bool(d.get("is_stale", False)),
+        )
+
+
+@dataclass
+class AgentPermissions:
+    read_datasets: bool = True
+    run_analysis: bool = True
+    edit_graphs: bool = True
+    export_figures: bool = True
+    modify_original_datasets: bool = False
+
+    def to_dict(self) -> dict[str, bool]:
+        return {
+            "read_datasets": bool(self.read_datasets),
+            "run_analysis": bool(self.run_analysis),
+            "edit_graphs": bool(self.edit_graphs),
+            "export_figures": bool(self.export_figures),
+            "modify_original_datasets": bool(self.modify_original_datasets),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> AgentPermissions:
+        return cls(
+            read_datasets=bool(d.get("read_datasets", True)),
+            run_analysis=bool(d.get("run_analysis", True)),
+            edit_graphs=bool(d.get("edit_graphs", True)),
+            export_figures=bool(d.get("export_figures", True)),
+            modify_original_datasets=bool(d.get("modify_original_datasets", False)),
+        )
 
 
 @dataclass

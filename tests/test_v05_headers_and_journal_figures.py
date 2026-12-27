@@ -209,6 +209,13 @@ def test_journal_90x62mm_superplot_export_and_caption(tmp_path: Path) -> None:
     )
     assert ax.get_title() == ""
     assert ax.get_xlabel() == ""
+    x_lo, x_hi = ax.get_xlim()
+    assert (x_hi - x_lo) < 2.8, f"Expected tight journal xlim span < 2.8, got {x_hi - x_lo:.3f}"
+    # Harmonized marker edge widths match 7 pt Arial stem (>= 0.65 pt)
+    assert len(ax.collections) >= 2
+    for coll in ax.collections:
+        lws = coll.get_linewidths()
+        assert len(lws) > 0 and min(lws) >= 0.65, f"Marker stroke too thin: {lws}"
     assert list(ax.get_yticks()) == [5.0, 10.0, 15.0, 20.0, 25.0, 30.0]
     leg = ax.get_legend()
     assert leg is not None
@@ -219,6 +226,42 @@ def test_journal_90x62mm_superplot_export_and_caption(tmp_path: Path) -> None:
     # Patient trend lines drawn across phases
     assert len(ax.lines) >= 3
     win.close()
+
+
+def test_journal_compact_72x50_and_arial_mathtext_no_missing_glyphs(tmp_path: Path) -> None:
+    import warnings
+    from biostat_studio.ui.plot_engine import export_plot_figure
+
+    name, ttype, cols, rows, _ = ct_atrial_motion_demo()
+    scols, srows = spreadsheet_to_structured(TableData("ct", "p", name, ttype, cols, rows))
+    out_png = tmp_path / "compact_72x50.png"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rep = export_plot_figure(
+            out_png,
+            "png",
+            "Ca²⁺ transient",
+            scols,
+            srows,
+            "superplot",
+            style={
+                "preset": "journal_compact",
+                "error_bars": "sem",
+                "connect_units": True,
+                "show_title": True,
+                "ylabel": "ΔR/R₀",
+            },
+        )
+    assert rep.is_exportable and out_png.exists()
+    missing_glyph_warns = [str(w.message) for w in caught if "missing from font(s) Arial" in str(w.message)]
+    assert not missing_glyph_warns, f"Unexpected missing Arial glyph warnings: {missing_glyph_warns}"
+    with Image.open(out_png) as im:
+        exp_w = round(72.0 / 25.4 * 600)
+        exp_h = round(50.0 / 25.4 * 600)
+        assert abs(im.width - exp_w) <= 2, f"Expected width {exp_w}, got {im.width}"
+        assert abs(im.height - exp_h) <= 2, f"Expected height {exp_h}, got {im.height}"
+        dpi_x, dpi_y = im.info.get("dpi", (0, 0))
+        assert abs(dpi_x - 600) < 2 and abs(dpi_y - 600) < 2
 
 
 def test_explicit_biological_unit_mean_summary_and_brackets(tmp_path: Path) -> None:

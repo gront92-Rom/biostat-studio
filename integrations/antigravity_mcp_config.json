@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "biostat": {
+      "command": "C:/Users/Roman/biostat-studio/.venv/Scripts/python.exe",
+      "args": [
+        "-m",
+        "biostat_studio.mcp_server",
+        "--client",
+        "antigravity"
+      ]
+    }
+  }
+}
