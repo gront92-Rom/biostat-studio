@@ -12,12 +12,14 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -56,7 +58,10 @@ class AgentCenterView(QWidget):
         r_txt = "R ready" if self.runtime.rscript_exe else "R missing"
         self.runtime_lbl = QLabel(f"Workspace: {self.db.db_path.name}  ·  Py {py_short} · {r_txt} · 17 MCP tools")
         self.runtime_lbl.setStyleSheet("color: #475569; font-size: 12px;")
-        hdr_row.addWidget(self.runtime_lbl)
+        self.runtime_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.runtime_lbl.setMinimumWidth(80)
+        self.runtime_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        hdr_row.addWidget(self.runtime_lbl, 1)
         root.addLayout(hdr_row)
 
         # Connection cards row
@@ -92,10 +97,11 @@ class AgentCenterView(QWidget):
         ))
         root.addLayout(cards_row)
 
-        # Permissions panel
+        # Permissions panel (compact 3-row × 2-col grid to fit standard monitors)
         perm_box = QGroupBox("Agent permissions (enforced on Python API, CLI && MCP)")
-        play = QHBoxLayout(perm_box)
-        play.setSpacing(14)
+        play = QGridLayout(perm_box)
+        play.setHorizontalSpacing(14)
+        play.setVerticalSpacing(5)
         self.chk_read = QCheckBox("Read datasets")
         self.chk_run = QCheckBox("Run statistical analysis")
         self.chk_graphs = QCheckBox("Create && edit graphs/layouts")
@@ -105,7 +111,10 @@ class AgentCenterView(QWidget):
 
         for ck in (self.chk_read, self.chk_run, self.chk_graphs, self.chk_export):
             ck.stateChanged.connect(self._on_perm_changed)
-            play.addWidget(ck)
+        play.addWidget(self.chk_read, 0, 0)
+        play.addWidget(self.chk_run, 0, 1)
+        play.addWidget(self.chk_graphs, 1, 0)
+        play.addWidget(self.chk_export, 1, 1)
 
         self.chk_modify_raw.stateChanged.connect(self._on_perm_changed)
         danger_pill = QFrame()
@@ -116,8 +125,8 @@ class AgentCenterView(QWidget):
         dlay = QHBoxLayout(danger_pill)
         dlay.setContentsMargins(8, 3, 8, 3)
         dlay.addWidget(self.chk_modify_raw)
-        play.addWidget(danger_pill)
-        play.addStretch(1)
+        play.addWidget(danger_pill, 2, 0, 1, 2, Qt.AlignLeft)
+        play.setColumnStretch(2, 1)
         root.addWidget(perm_box)
 
         # Activity Log
@@ -148,6 +157,8 @@ class AgentCenterView(QWidget):
         llay.addLayout(flt)
 
         self.log_table = QTableWidget(0, 7)
+        self.log_table.setMinimumWidth(420)
+        self.log_table.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.log_table.setHorizontalHeaderLabels(["Time (UTC)", "Actor", "Tool", "Target", "Status", "ms", "Summary"])
         self.log_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.log_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
@@ -175,17 +186,21 @@ class AgentCenterView(QWidget):
 
     def _make_card(self, title: str, subtitle: str, btn_text: str, snippet_fn: Any, accent: str) -> QGroupBox:
         box = QGroupBox(title)
+        box.setMinimumWidth(150)
+        box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         box.setStyleSheet(f"QGroupBox {{ border: 1px solid #cbd5e1; border-top: 3px solid {accent}; border-radius: 6px; padding: 8px; background: #ffffff; }} QGroupBox::title {{ color: {accent}; font-weight: 700; }}")
         lay = QVBoxLayout(box)
-        lay.setSpacing(6)
+        lay.setSpacing(5)
         sub = QLabel(subtitle)
         sub.setStyleSheet("color: #475569; font-size: 11.5px;")
         sub.setWordWrap(True)
         lay.addWidget(sub)
-        status = QLabel("Ready to configure (manual copy)")
+        status = QLabel("Ready (manual copy)")
         status.setStyleSheet("color: #64748b; font-size: 11px;")
         lay.addWidget(status)
         btn = QPushButton(btn_text)
+        btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        btn.setMinimumWidth(110)
         btn.clicked.connect(lambda: self._copy_snippet(snippet_fn(), status))
         lay.addWidget(btn)
         return box

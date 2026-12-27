@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
-from matplotlib.ticker import AutoMinorLocator, LogLocator, MaxNLocator
+from matplotlib.ticker import AutoMinorLocator, LogLocator, MaxNLocator, MultipleLocator
 from matplotlib.transforms import Bbox
 from scipy import stats
 
@@ -2782,6 +2782,142 @@ def _render_restitution(
     return True, bool(show_legend_req or len(series_names) >= 2), leg_kw, (legend_handles if legend_handles else None)
 
 
+# ── Per-element overrides & X/Y axis limit helpers (v1.0) ───────────────────
+
+def _parse_opt_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        fv = float(val)
+        return fv if math.isfinite(fv) else None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        fv = float(s)
+        return fv if math.isfinite(fv) else None
+    except ValueError:
+        return None
+
+
+def _apply_element_overrides(preset: PlotPreset, style: dict[str, Any]) -> PlotPreset:
+    """Apply explicit per-element typography, stroke, tick, and frame overrides onto a PlotPreset."""
+    if not style:
+        return preset
+    updates: dict[str, Any] = {}
+    for fk in ("title_pt", "label_pt", "tick_pt", "legend_pt"):
+        fv = _parse_opt_float(style.get(fk))
+        if fv is not None and fv > 0:
+            updates[fk] = max(5.0, min(36.0, fv))
+    for lk in ("spine_lw", "data_lw", "err_lw"):
+        lv = _parse_opt_float(style.get(lk))
+        if lv is not None and lv > 0:
+            updates[lk] = max(0.35, min(6.0, lv))
+    if "spine_lw" in updates:
+        updates["tick_lw"] = max(0.5, updates["spine_lw"] * 0.9)
+    td = str(style.get("tick_dir", "") or "").strip().lower()
+    if td in ("out", "in"):
+        updates["tick_dir"] = td
+    bs = style.get("box_spines")
+    if isinstance(bs, bool):
+        updates["box_spines"] = bs
+    elif isinstance(bs, str) and bs.strip().lower() in ("true", "false"):
+        updates["box_spines"] = bs.strip().lower() == "true"
+    return replace(preset, **updates) if updates else preset
+
+
+def _apply_axis_limits_and_ticks(
+    ax: Any,
+    *,
+    is_numeric_x: bool,
+    log_x: bool,
+    log_y: bool,
+    xmin_ov: Any,
+    xmax_ov: Any,
+    ymin_ov: Any,
+    ymax_ov: Any,
+    x_step: Any,
+    y_step: Any,
+    report: PlotReport,
+) -> tuple[bool, bool]:
+    """Apply optional explicit X/Y axis limits and major tick step locators safely."""
+    custom_x = False
+    custom_y = False
+
+    if is_numeric_x:
+        xlo_ov = _parse_opt_float(xmin_ov)
+        xhi_ov = _parse_opt_float(xmax_ov)
+        cur_xlo, cur_xhi = ax.get_xlim()
+        if xlo_ov is not None or xhi_ov is not None:
+            lo = xlo_ov if xlo_ov is not None else cur_xlo
+            hi = xhi_ov if xhi_ov is not None else cur_xhi
+            if log_x:
+                if lo <= 0:
+                    report.warn("Log X min must be > 0; kept automatic lower limit.")
+                    lo = cur_xlo
+                if hi <= 0:
+                    report.warn("Log X max must be > 0; kept automatic upper limit.")
+                    hi = cur_xhi
+            if lo > hi:
+                lo, hi = hi, lo
+            if lo < hi:
+                ax.set_xlim(lo, hi)
+                cur_xlo, cur_xhi = lo, hi
+        xs = _parse_opt_float(x_step)
+        if xs is not None and xs > 0 and not log_x:
+            span_x = abs(float(cur_xhi) - float(cur_xlo))
+            if span_x / xs <= 40.0:
+                ax.xaxis.set_major_locator(MultipleLocator(xs))
+                custom_x = True
+            else:
+                report.warn("X tick step too small for axis span; ignored.")
+
+    ylo_ov = _parse_opt_float(ymin_ov)
+    yhi_ov = _parse_opt_float(ymax_ov)
+    cur_ylo, cur_yhi = ax.get_ylim()
+    if ylo_ov is not None or yhi_ov is not None:
+        lo = ylo_ov if ylo_ov is not None else cur_ylo
+        hi = yhi_ov if yhi_ov is not None else cur_yhi
+        if log_y:
+            if lo <= 0:
+                report.warn("Log Y min must be > 0; kept automatic lower limit.")
+                lo = cur_ylo
+            if hi <= 0:
+                report.warn("Log Y max must be > 0; kept automatic upper limit.")
+                hi = cur_yhi
+        if lo > hi:
+            lo, hi = hi, lo
+        if lo < hi:
+            ax.set_ylim(lo, hi)
+            cur_ylo, cur_yhi = lo, hi
+    ys = _parse_opt_float(y_step)
+    if ys is not None and ys > 0 and not log_y:
+        span_y = abs(float(cur_yhi) - float(cur_ylo))
+        if span_y / ys <= 40.0:
+            ax.yaxis.set_major_locator(MultipleLocator(ys))
+            custom_y = True
+        else:
+            report.warn("Y tick step too small for axis span; ignored.")
+
+    return custom_x, custom_y
+
+
+def _apply_legend_loc_override(legend_kwargs: dict[str, Any], style: dict[str, Any]) -> None:
+    """Apply optional explicit legend location override."""
+    loc = str(style.get("legend_loc", "") or "").strip().lower()
+    if not loc or loc == "auto":
+        return
+    if loc in ("best", "upper right", "upper left", "lower right", "lower left"):
+        legend_kwargs["loc"] = loc
+        legend_kwargs.pop("bbox_to_anchor", None)
+    elif loc == "top":
+        legend_kwargs["loc"] = "lower center"
+        legend_kwargs["bbox_to_anchor"] = (0.5, 1.02)
+    elif loc == "right":
+        legend_kwargs["loc"] = "center left"
+        legend_kwargs["bbox_to_anchor"] = (1.02, 0.5)
+
+
 # ── Main publication renderer ────────────────────────────────────────────────
 
 def render_plot_to_axes(
@@ -2796,7 +2932,7 @@ def render_plot_to_axes(
 ) -> PlotReport:
     """Render one of the 7 publication plot types onto `ax` and return a `PlotReport`."""
     st = style or {}
-    preset = _resolve_preset(st)
+    preset = _apply_element_overrides(_resolve_preset(st), st)
     report = PlotReport(metadata={"plot_type": ptype, "preset": preset.key})
 
     proof_mode = str(st.get("proofing", "none") or "none").strip().lower()
@@ -2828,8 +2964,12 @@ def render_plot_to_axes(
     ylabel_ov = str(st.get("ylabel", "") or "").strip()
     x_unit = str(st.get("x_unit", "") or "").strip()
     y_unit = str(st.get("y_unit", "") or "").strip()
+    xmin_ov = st.get("xmin")
+    xmax_ov = st.get("xmax")
+    x_step_ov = st.get("x_tick_step")
     ymin_ov = st.get("ymin")
     ymax_ov = st.get("ymax")
+    y_step_ov = st.get("y_tick_step")
     x_ov = str(st.get("x_col", "") or "").strip()
     y_ov = str(st.get("y_col", "") or "").strip()
     g_ov = str(st.get("group_col", "") or "").strip()
@@ -2896,10 +3036,20 @@ def render_plot_to_axes(
         if handles_c:
             custom_legend_handles = handles_c
         legend_kwargs.update(leg_kw_c)
+        _apply_legend_loc_override(legend_kwargs, st)
+        if log_x:
+            ax.set_xscale("log")
+        if log_y:
+            ax.set_yscale("log")
+        cx, cy = _apply_axis_limits_and_ticks(
+            ax, is_numeric_x=True, log_x=log_x, log_y=log_y,
+            xmin_ov=xmin_ov, xmax_ov=xmax_ov, ymin_ov=ymin_ov, ymax_ov=ymax_ov,
+            x_step=x_step_ov, y_step=y_step_ov, report=report,
+        )
         if show_legend and custom_legend_handles:
             ax.legend(handles=custom_legend_handles, **legend_kwargs)
         if apply_chrome_at_end:
-            _apply_axis_chrome(ax, preset, is_numeric_x=True, log_x=log_x, log_y=log_y, show_grid=show_grid, keep_custom_yticks=False)
+            _apply_axis_chrome(ax, preset, is_numeric_x=True, log_x=log_x, log_y=log_y, show_grid=show_grid, keep_custom_yticks=cy, keep_custom_xticks=cx)
         return report
 
     if ptype == "spark_rate":
@@ -2914,14 +3064,17 @@ def render_plot_to_axes(
         if handles_c:
             custom_legend_handles = handles_c
         legend_kwargs.update(leg_kw_c)
+        _apply_legend_loc_override(legend_kwargs, st)
         if show_legend and custom_legend_handles:
             ax.legend(handles=custom_legend_handles, **legend_kwargs)
         if log_y:
             ax.set_yscale("log")
-        if ymin_ov is not None or ymax_ov is not None:
-            cur_lo, cur_hi = ax.get_ylim()
-            ax.set_ylim(ymin_ov if ymin_ov is not None else cur_lo, ymax_ov if ymax_ov is not None else cur_hi)
-        _apply_axis_chrome(ax, preset, is_numeric_x=False, log_x=False, log_y=log_y, show_grid=show_grid, keep_custom_yticks=False)
+        _cx, cy = _apply_axis_limits_and_ticks(
+            ax, is_numeric_x=False, log_x=False, log_y=log_y,
+            xmin_ov=None, xmax_ov=None, ymin_ov=ymin_ov, ymax_ov=ymax_ov,
+            x_step=None, y_step=y_step_ov, report=report,
+        )
+        _apply_axis_chrome(ax, preset, is_numeric_x=False, log_x=False, log_y=log_y, show_grid=show_grid, keep_custom_yticks=cy)
         return report
 
     if ptype == "bland_altman":
@@ -2933,7 +3086,13 @@ def render_plot_to_axes(
         )
         if not report.is_exportable:
             return report
-        _apply_axis_chrome(ax, preset, is_numeric_x=True, log_x=False, log_y=False, show_grid=show_grid, keep_custom_yticks=False, keep_custom_xticks=True)
+        cx, cy = _apply_axis_limits_and_ticks(
+            ax, is_numeric_x=True, log_x=False, log_y=False,
+            xmin_ov=xmin_ov, xmax_ov=xmax_ov, ymin_ov=ymin_ov, ymax_ov=ymax_ov,
+            x_step=x_step_ov, y_step=y_step_ov, report=report,
+        )
+        keep_cx = True if (cx or (_parse_opt_float(xmin_ov) is None and _parse_opt_float(xmax_ov) is None)) else False
+        _apply_axis_chrome(ax, preset, is_numeric_x=True, log_x=False, log_y=False, show_grid=show_grid, keep_custom_yticks=cy, keep_custom_xticks=keep_cx)
         return report
 
     if ptype == "poincare":
@@ -2945,9 +3104,16 @@ def render_plot_to_axes(
         )
         if not report.is_exportable:
             return report
+        _apply_legend_loc_override(leg_kw_c, st)
         if show_legend and handles_c:
             ax.legend(handles=handles_c, **leg_kw_c)
-        _apply_axis_chrome(ax, preset, is_numeric_x=True, log_x=False, log_y=False, show_grid=show_grid, keep_custom_yticks=True)
+        cx, cy = _apply_axis_limits_and_ticks(
+            ax, is_numeric_x=True, log_x=False, log_y=False,
+            xmin_ov=xmin_ov, xmax_ov=xmax_ov, ymin_ov=ymin_ov, ymax_ov=ymax_ov,
+            x_step=x_step_ov, y_step=y_step_ov, report=report,
+        )
+        keep_cy = True if (cy or (_parse_opt_float(ymin_ov) is None and _parse_opt_float(ymax_ov) is None)) else False
+        _apply_axis_chrome(ax, preset, is_numeric_x=True, log_x=False, log_y=False, show_grid=show_grid, keep_custom_yticks=keep_cy, keep_custom_xticks=cx)
         return report
 
     if ptype == "restitution":
@@ -2960,16 +3126,19 @@ def render_plot_to_axes(
         )
         if not report.is_exportable:
             return report
+        _apply_legend_loc_override(leg_kw_c, st)
         if show_legend and handles_c:
             ax.legend(handles=handles_c, **leg_kw_c)
         if log_x:
             ax.set_xscale("log")
         if log_y:
             ax.set_yscale("log")
-        if ymin_ov is not None or ymax_ov is not None:
-            cur_lo, cur_hi = ax.get_ylim()
-            ax.set_ylim(ymin_ov if ymin_ov is not None else cur_lo, ymax_ov if ymax_ov is not None else cur_hi)
-        _apply_axis_chrome(ax, preset, is_numeric_x=True, log_x=log_x, log_y=log_y, show_grid=show_grid, keep_custom_yticks=False)
+        cx, cy = _apply_axis_limits_and_ticks(
+            ax, is_numeric_x=True, log_x=log_x, log_y=log_y,
+            xmin_ov=xmin_ov, xmax_ov=xmax_ov, ymin_ov=ymin_ov, ymax_ov=ymax_ov,
+            x_step=x_step_ov, y_step=y_step_ov, report=report,
+        )
+        _apply_axis_chrome(ax, preset, is_numeric_x=True, log_x=log_x, log_y=log_y, show_grid=show_grid, keep_custom_yticks=cy, keep_custom_xticks=cx)
         return report
 
     # ── XY scatter / Dose-response & XY Line + Points (Traces) ────────────
@@ -4086,10 +4255,22 @@ def render_plot_to_axes(
 
     if log_y:
         ax.set_yscale("log")
-    if ymin_ov is not None or ymax_ov is not None:
-        cur_lo, cur_hi = ax.get_ylim()
-        ax.set_ylim(ymin_ov if ymin_ov is not None else cur_lo, ymax_ov if ymax_ov is not None else cur_hi)
+    cx_main, cy_main = _apply_axis_limits_and_ticks(
+        ax,
+        is_numeric_x=is_numeric_x,
+        log_x=(log_x and is_numeric_x),
+        log_y=log_y,
+        xmin_ov=xmin_ov,
+        xmax_ov=xmax_ov,
+        ymin_ov=ymin_ov,
+        ymax_ov=ymax_ov,
+        x_step=x_step_ov,
+        y_step=y_step_ov,
+        report=report,
+    )
+    custom_yticks_set = custom_yticks_set or cy_main
 
+    _apply_legend_loc_override(legend_kwargs, st)
     if show_legend:
         if custom_legend_handles:
             ax.legend(handles=custom_legend_handles, **legend_kwargs)
@@ -4106,6 +4287,7 @@ def render_plot_to_axes(
         log_y=log_y,
         show_grid=show_grid,
         keep_custom_yticks=custom_yticks_set,
+        keep_custom_xticks=cx_main,
     )
     return report
 
@@ -4657,7 +4839,7 @@ def audit_figure_quality(
 
     clean_style = dict(style or {})
     clean_style.pop("proofing", None)
-    preset = _resolve_preset(clean_style)
+    preset = _apply_element_overrides(_resolve_preset(clean_style), clean_style)
     raw_pal = list(clean_style.get("palette") or (JOURNAL_SUPERPLOT_PALETTE if (ptype == "superplot" and preset.key in JOURNAL_PRESET_KEYS) else DEFAULT_PALETTE))
     has_redundant = ptype in ("superplot", "paired", "xy", "xy_line", "grouped_scatter", "distribution", "bar_points", "kinetic_trace", "spark_rate", "bland_altman", "poincare", "restitution") or preset.bw_linestyles
 
@@ -4771,7 +4953,7 @@ def export_plot_figure(
 
     export_style = dict(style or {})
     export_style.pop("proofing", None)
-    preset = _resolve_preset(export_style)
+    preset = _apply_element_overrides(_resolve_preset(export_style), export_style)
     fmt_l = fmt.strip().lower()
     if fmt_l == "png":
         eff_dpi = int(dpi) if dpi is not None else 600
@@ -5135,7 +5317,7 @@ def render_graph_preview_png(
     preview_style = dict(style or {})
     if proofing and proofing != "none":
         preview_style["proofing"] = proofing
-    preset = _resolve_preset(preview_style)
+    preset = _apply_element_overrides(_resolve_preset(preview_style), preview_style)
     with mpl.rc_context(JOURNAL_RC):
         fig = Figure(figsize=(preset.width_mm * MM, preset.height_mm * MM), dpi=dpi, facecolor="#ffffff", layout="constrained")
         ax = fig.add_subplot(111)

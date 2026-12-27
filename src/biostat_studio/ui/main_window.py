@@ -7,6 +7,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -76,7 +77,18 @@ class MainWindow(QMainWindow):
         super().__init__()
         apply_light_theme()
         self.setWindowTitle("BioStat Studio v0.6 — Agent-Ready Biostatistics Platform")
-        self.resize(1360, 860)
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            init_w = min(1280, max(980, avail.width() - 40))
+            init_h = min(800, max(640, avail.height() - 40))
+            self.resize(init_w, init_h)
+            self.move(
+                avail.x() + max(0, (avail.width() - init_w) // 2),
+                avail.y() + max(0, (avail.height() - init_h) // 2),
+            )
+        else:
+            self.resize(1260, 780)
 
         self.runtime = detect_runtime()
         target_db = Path(db_path) if db_path else (DEFAULT_DATA_DIR / "biostat_workspace.sqlite")
@@ -192,8 +204,8 @@ class MainWindow(QMainWindow):
         self.project_tree.itemClicked.connect(self._on_tree_click)
         self.project_tree.customContextMenuRequested.connect(self._on_tree_context_menu)
         llay.addWidget(self.project_tree, 1)
-        left.setMinimumWidth(235)
-        left.setMaximumWidth(340)
+        left.setMinimumWidth(185)
+        left.setMaximumWidth(285)
         splitter.addWidget(left)
 
         # Center workspace tabs
@@ -230,6 +242,7 @@ class MainWindow(QMainWindow):
         clay.addWidget(self.header_hint_bar)
 
         self.workspace_tabs = QTabWidget()
+        self.workspace_tabs.setUsesScrollButtons(True)
 
         # Spreadsheet view (primary!)
         self.sheet_model = BioStatTableModel(editable=True, parent=self)
@@ -272,7 +285,7 @@ class MainWindow(QMainWindow):
 
         clay.addWidget(self.workspace_tabs, 1)
         splitter.addWidget(center)
-        splitter.setSizes([255, 1070])
+        splitter.setSizes([210, max(760, self.width() - 230)])
         self.setCentralWidget(splitter)
 
         self.status_bar = QStatusBar()

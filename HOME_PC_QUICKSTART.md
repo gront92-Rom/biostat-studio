@@ -6,13 +6,13 @@
 ## 1. Скопировать на локальный диск (рекомендуется)
 Скопируйте папку `BioStat_Studio` с Google Drive на локальный диск, например:
 ```powershell
-robocopy "G:\My Drive\03_Dev_&_Tools\BioStat_Studio" "C:\Users\Roman\biostat-studio" /E /XD .venv backups dist build __pycache__ .pytest_cache
+robocopy "G:\My Drive\03_Dev_&_Tools\BioStat_Studio" "C:\BioStat_Studio" /E /XD .venv backups dist build __pycache__ .pytest_cache
 ```
 *(Можно запускать и из другой локальной папки — жёстких путей в `requirements.lock` больше нет.)*
 
 ## 2. Автоматическая установка изолированного окружения и самопроверка (`S9`)
 ```powershell
-cd C:\Users\Roman\biostat-studio
+cd C:\BioStat_Studio
 powershell -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1
 ```
 Что сделает `bootstrap.ps1`:

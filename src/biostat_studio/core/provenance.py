@@ -91,7 +91,8 @@ def generate_methods_text(
 
 def build_standalone_python_worker_source() -> str:
     """Return a self-contained copy of python_worker_cli.py with ZERO biostat_studio imports."""
-    src_path = Path(__file__).resolve().parents[1] / "workers" / "python_worker_cli.py"
+    from biostat_studio.core.config import get_workers_dir
+    src_path = get_workers_dir() / "python_worker_cli.py"
     code = src_path.read_text(encoding="utf-8")
     needle = "from biostat_studio.core.provenance import utc_now_iso"
     if needle not in code:
@@ -197,8 +198,9 @@ def export_standalone_zip_bundle(
         zf.writestr("METHODS_EN.txt", result.methods_text_en)
         zf.writestr("METHODS_RU.txt", result.methods_text_ru)
         if result.generated_script_lang == "r":
+            from biostat_studio.core.config import get_r_scripts_dir
             zf.writestr("analysis.R", build_reproducible_r_script(spec))
-            r_dir = Path(__file__).resolve().parents[1] / "workers" / "r_scripts"
+            r_dir = get_r_scripts_dir()
             for rfile in ("runner.R", "methods_core.R", "methods_bio.R"):
                 zf.writestr(f"r_scripts/{rfile}", (r_dir / rfile).read_text(encoding="utf-8"))
         else:

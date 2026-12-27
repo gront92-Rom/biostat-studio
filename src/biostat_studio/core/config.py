@@ -79,5 +79,13 @@ def detect_runtime() -> RuntimeEnvironment:
     )
 
 
+def get_workers_dir() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        meipass_workers = Path(getattr(sys, "_MEIPASS")) / "biostat_studio" / "workers"
+        if meipass_workers.is_dir():
+            return meipass_workers
+    return Path(__file__).resolve().parents[1] / "workers"
+
+
 def get_r_scripts_dir() -> Path:
-    return Path(__file__).resolve().parents[1] / "workers" / "r_scripts"
+    return get_workers_dir() / "r_scripts"

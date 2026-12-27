@@ -13,17 +13,20 @@ import matplotlib
 matplotlib.use("QtAgg")
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QByteArray, QMimeData, Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -39,6 +42,7 @@ from biostat_studio.ui.plot_engine import (
     export_layout_figure,
     layout_dimensions_mm,
     render_layout_figure,
+    render_layout_preview_png,
     resolve_layout_template,
 )
 
@@ -57,28 +61,45 @@ class LayoutView(QWidget):
         self._suppress_emit = False
 
         root = QVBoxLayout(self)
-        top = QHBoxLayout()
-        top.addWidget(QLabel("Saved:"))
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(5)
+
+        # Compact 2-row toolbar (fits standard 1280/1366 monitors without clipping)
+        top1 = QHBoxLayout()
+        top1.setSpacing(6)
+        top1.addWidget(QLabel("Saved:"))
         self.layout_combo = QComboBox()
-        self.layout_combo.setMinimumWidth(135)
+        self.layout_combo.setMinimumContentsLength(5)
+        self.layout_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.layout_combo.setMinimumWidth(90)
+        self.layout_combo.setMaximumWidth(185)
         self.layout_combo.addItem("(unsaved)", "")
         self.layout_combo.currentIndexChanged.connect(self._on_saved_layout_selected)
-        top.addWidget(self.layout_combo)
+        top1.addWidget(self.layout_combo)
 
-        self.btn_save_layout = QPushButton("Save layout")
+        self.btn_save_layout = QPushButton("Save")
+        self.btn_save_layout.setStyleSheet("padding: 4px 8px;")
         self.btn_save_layout.setToolTip("Save current multi-panel layout to SQLite (shared with CLI/MCP agents)")
         self.btn_save_layout.clicked.connect(self._emit_save_layout)
-        top.addWidget(self.btn_save_layout)
+        top1.addWidget(self.btn_save_layout)
 
-        top.addWidget(QLabel("Template:"))
+        top1.addWidget(QLabel("Template:"))
         self.grid_combo = QComboBox()
+        self.grid_combo.setMinimumContentsLength(5)
+        self.grid_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.grid_combo.setMinimumWidth(95)
+        self.grid_combo.setMaximumWidth(195)
         for t_key, t_meta in LAYOUT_TEMPLATES.items():
             self.grid_combo.addItem(t_meta["label"], t_meta["grid"])
             self.grid_combo.setItemData(self.grid_combo.count() - 1, t_key, role=0x0101)
         self.grid_combo.currentIndexChanged.connect(self._on_template_changed)
-        top.addWidget(self.grid_combo)
+        top1.addWidget(self.grid_combo)
 
         self.style_preset_combo = QComboBox()
+        self.style_preset_combo.setMinimumContentsLength(5)
+        self.style_preset_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.style_preset_combo.setMinimumWidth(100)
+        self.style_preset_combo.setMaximumWidth(205)
         self.style_preset_combo.setToolTip("Apply uniform journal/presentation preset across all panels")
         self.style_preset_combo.addItem("Compact 85 mm (default)", "")
         self.style_preset_combo.addItem("Keep each panel's preset", "keep_panel")
@@ -86,63 +107,95 @@ class LayoutView(QWidget):
             if key != "compact_85mm":
                 self.style_preset_combo.addItem(lbl, key)
         self.style_preset_combo.currentIndexChanged.connect(self.render)
-        top.addWidget(self.style_preset_combo)
+        top1.addWidget(self.style_preset_combo)
 
         self.case_combo = QComboBox()
+        self.case_combo.setMinimumContentsLength(4)
+        self.case_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.case_combo.setMinimumWidth(68)
+        self.case_combo.setMaximumWidth(125)
         self.case_combo.setToolTip("Panel label style: A–F (AHA/JCB/Cell) or a–f (Nature/NCB)")
         self.case_combo.addItem("Auto", "auto")
         self.case_combo.addItem("A, B, C", "upper")
         self.case_combo.addItem("a, b, c (Nature)", "lower")
         self.case_combo.currentIndexChanged.connect(self.render)
-        top.addWidget(self.case_combo)
+        top1.addWidget(self.case_combo)
 
-        self.hide_titles_chk = QCheckBox("No panel titles")
+        self.hide_titles_chk = QCheckBox("No titles")
         self.hide_titles_chk.setToolTip("Hide redundant inner subplot titles for clean journal figures")
         self.hide_titles_chk.stateChanged.connect(self.render)
-        top.addWidget(self.hide_titles_chk)
+        top1.addWidget(self.hide_titles_chk)
+        top1.addStretch(1)
+        root.addLayout(top1)
 
+        top2 = QHBoxLayout()
+        top2.setSpacing(4)
+        self.status_lbl = QLabel("Assign panels A–F from project tables/graphs")
+        self.status_lbl.setStyleSheet("color: #4b5d70; font-size: 12px;")
+        self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.status_lbl.setMinimumWidth(60)
+        top2.addWidget(self.status_lbl, 1)
+
+        self.btn_audit = QPushButton("QC Audit")
+        self.btn_audit.setStyleSheet("padding: 4px 7px;")
+        self.btn_audit.clicked.connect(self.open_qc_audit_dialog)
+        self.btn_copy_ppt = QPushButton("Copy for PowerPoint")
+        self.btn_copy_ppt.setObjectName("primaryAction")
+        self.btn_copy_ppt.setStyleSheet("padding: 4px 8px;")
+        self.btn_copy_ppt.setToolTip("Copy crisp high-DPI PNG + bitmap to clipboard for PowerPoint/Word (Ctrl+Shift+C)")
+        self.btn_copy_ppt.clicked.connect(lambda: self.copy_to_clipboard(silent=False))
         self.dpi_combo = QComboBox()
+        self.dpi_combo.setMinimumContentsLength(4)
+        self.dpi_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.dpi_combo.setMinimumWidth(72)
         self.dpi_combo.addItem("Auto DPI", None)
         self.dpi_combo.addItem("300 dpi", 300)
         self.dpi_combo.addItem("450 dpi", 450)
         self.dpi_combo.addItem("600 dpi", 600)
-        top.addWidget(self.dpi_combo)
-
-        self.btn_audit = QPushButton("QC Audit")
-        self.btn_audit.clicked.connect(self.open_qc_audit_dialog)
-        self.btn_svg = QPushButton("Export SVG")
-        self.btn_pdf = QPushButton("Export PDF")
+        self.btn_svg = QPushButton("SVG")
+        self.btn_svg.setToolTip("Export Layout as SVG vector")
+        self.btn_pdf = QPushButton("PDF")
+        self.btn_pdf.setToolTip("Export Layout as PDF (TrueType fonts)")
         self.btn_eps = QPushButton("EPS")
-        self.btn_png = QPushButton("Export PNG (600 dpi)")
-        self.btn_tiff = QPushButton("Export TIFF (300 dpi)")
+        self.btn_eps.setToolTip("Export Layout as EPS vector")
+        self.btn_png = QPushButton("PNG")
+        self.btn_png.setToolTip("Export Layout as PNG (default 600 dpi)")
+        self.btn_tiff = QPushButton("TIFF")
+        self.btn_tiff.setToolTip("Export Layout as TIFF LZW (default 300 dpi)")
+        for b in (self.btn_svg, self.btn_pdf, self.btn_eps, self.btn_png, self.btn_tiff):
+            b.setStyleSheet("padding: 4px 7px;")
         self.btn_svg.clicked.connect(lambda: self.export_layout("svg"))
         self.btn_pdf.clicked.connect(lambda: self.export_layout("pdf"))
         self.btn_eps.clicked.connect(lambda: self.export_layout("eps"))
         self.btn_png.clicked.connect(lambda: self.export_layout("png"))
         self.btn_tiff.clicked.connect(lambda: self.export_layout("tiff"))
-        top.addWidget(self.btn_audit)
-        top.addWidget(self.btn_svg)
-        top.addWidget(self.btn_pdf)
-        top.addWidget(self.btn_eps)
-        top.addWidget(self.btn_png)
-        top.addWidget(self.btn_tiff)
-        root.addLayout(top)
+        for b in (self.btn_audit, self.btn_copy_ppt, self.dpi_combo, self.btn_svg, self.btn_pdf, self.btn_eps, self.btn_png, self.btn_tiff):
+            top2.addWidget(b)
+        root.addLayout(top2)
 
-        self.status_lbl = QLabel("Assign panels A–F from project tables/graphs")
-        self.status_lbl.setStyleSheet("color: #4b5d70; font-size: 12px;")
-        root.addWidget(self.status_lbl)
+        self._copy_shortcut = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
+        self._copy_shortcut.activated.connect(lambda: self.copy_to_clipboard(silent=False))
 
-        pick_row = QHBoxLayout()
-        for letter in ("A", "B", "C", "D", "E", "F"):
+        pick_grid = QGridLayout()
+        pick_grid.setHorizontalSpacing(8)
+        pick_grid.setVerticalSpacing(4)
+        for i, letter in enumerate(("A", "B", "C", "D", "E", "F")):
+            cell = QHBoxLayout()
+            cell.setSpacing(4)
             lbl = QLabel(f"<b>{letter}:</b>")
             cb = QComboBox()
-            cb.setMinimumWidth(115)
+            cb.setMinimumContentsLength(6)
+            cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumWidth(80)
             cb.currentIndexChanged.connect(self.render)
-            pick_row.addWidget(lbl)
-            pick_row.addWidget(cb, 1)
+            cell.addWidget(lbl)
+            cell.addWidget(cb, 1)
+            pick_grid.addLayout(cell, i // 3, i % 3)
             self._panel_lbls.append(lbl)
             self._combos.append(cb)
-        root.addLayout(pick_row)
+        for col_i in range(3):
+            pick_grid.setColumnStretch(col_i, 1)
+        root.addLayout(pick_grid)
         self._sync_panel_picker_visibility()
 
         self.fig = Figure(figsize=(175.0 / 25.4, 132.0 / 25.4), dpi=105, facecolor="#ffffff", layout="constrained")
@@ -354,7 +407,7 @@ class LayoutView(QWidget):
         )
 
         has_any = any(p is not None for p in panels)
-        for b in (self.btn_svg, self.btn_pdf, self.btn_eps, self.btn_png, self.btn_tiff):
+        for b in (self.btn_copy_ppt, self.btn_svg, self.btn_pdf, self.btn_eps, self.btn_png, self.btn_tiff):
             b.setEnabled(not blocking and has_any)
         if blocking:
             first = blocking[0]
@@ -375,6 +428,43 @@ class LayoutView(QWidget):
             self.status_lbl.setStyleSheet("color: #1f7a68; font-weight: 500; font-size: 12px;")
             self.status_lbl.setToolTip("No blocking issues or warnings.")
         self.canvas.draw_idle()
+
+    def copy_to_clipboard(self, *, dpi: int | None = None, silent: bool = True) -> bool:
+        """Render the layout as high-DPI PNG + bitmap onto the clipboard for PowerPoint/Word."""
+        blocking = self._check_blocked()
+        panels = self._active_panels()
+        if not any(p is not None for p in panels):
+            blocking.append("No panels assigned to layout.")
+        if blocking:
+            if not silent:
+                QMessageBox.warning(self, "Copy blocked", "\n".join(blocking))
+            return False
+        eff_dpi = int(dpi or self.dpi_combo.currentData() or 300)
+        png_bytes, _w, _h, b_issues, _warns = render_layout_preview_png(
+            self.grid_combo.currentData(),
+            panels,
+            dpi=eff_dpi,
+            proofing="none",
+            panel_case=self.current_panel_case(),
+            layout_options=self.current_layout_options(),
+        )
+        if b_issues:
+            if not silent:
+                QMessageBox.warning(self, "Copy blocked", "\n".join(b_issues))
+            return False
+        qimg = QImage.fromData(png_bytes, "PNG")
+        if qimg.isNull():
+            return False
+        dpm = int(round(eff_dpi / 0.0254))
+        qimg.setDotsPerMeterX(dpm)
+        qimg.setDotsPerMeterY(dpm)
+        mime = QMimeData()
+        mime.setImageData(qimg)
+        mime.setData("image/png", QByteArray(png_bytes))
+        QApplication.clipboard().setMimeData(mime)
+        self.btn_copy_ppt.setText(f"Copied ({eff_dpi} dpi) ✓")
+        QTimer.singleShot(2200, lambda: self.btn_copy_ppt.setText("Copy for PowerPoint"))
+        return True
 
     def export_layout(self, fmt: str, output_path: str | Path | None = None) -> bool:
         blocking = self._check_blocked()

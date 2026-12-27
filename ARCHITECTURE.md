@@ -8,7 +8,7 @@ Offline-first desktop biostatistics studio combining a familiar **GraphPad Prism
 ## 2. S0 Environment Audit (`MiCAM-PC`, 2026-12-23)
 | Component | Status | Notes |
 | :--- | :--- | :--- |
-| Project root | Isolated | `C:\Users\MiCAM\.gemini\antigravity\scratch\biostat-studio` |
+| Project root | Isolated | `<repo-root>/` (isolated `.venv`) |
 | Dedicated Python | `CPython 3.12.14` via `uv` | Isolated `.venv`; system Python 3.10 and microscope env untouched |
 | Free disk (`C:`) | `24.7 GB` | Lightweight `.venv` + optional R user runtime |
 | System Python quirk | `pandas 1.4.2` + `numpy 1.26.4` | Avoided completely by isolated `.venv` (`requirements.lock`) |
